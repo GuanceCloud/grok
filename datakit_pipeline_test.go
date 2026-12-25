@@ -2,43 +2,39 @@ package grok
 
 import (
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 )
 
 type datakitCompiledPattern struct {
-	pattern    string
-	current    *GrokRegexp
-	regexpOnly *GrokRegexp
+	pattern string
+	matcher *GrokRegexp
 }
 
 type datakitCompiledPipeline struct {
-	patterns   []datakitCompiledPattern
-	currentSet *MatcherSet
-	regexpSet  *MatcherSet
+	patterns []datakitCompiledPattern
+	set      *MatcherSet
 }
 
 type datakitMatchedFixture struct {
-	name       string
-	collector  string
-	pattern    string
-	line       string
-	current    *GrokRegexp
-	regexpOnly *GrokRegexp
-}
-
-type datakitPipelineExample struct {
-	name     string
-	line     string
-	pipeline *datakitCompiledPipeline
+	name      string
+	collector string
+	pattern   string
+	line      string
+	matcher   *GrokRegexp
 }
 
 func TestDatakitFixturesMatchRegexp(t *testing.T) {
 	fixtures, unmatched := loadMatchedDatakitFixtures(t)
 	if len(fixtures) == 0 {
 		t.Fatal("expected matched datakit grok fixtures")
+	}
+	for _, fixture := range fixtures {
+		fixture := fixture
+		t.Run(fixture.name, func(t *testing.T) {
+			assertRunParity(t, fixture.matcher, fixture.line, true)
+		})
 	}
 	if len(unmatched) > 0 {
 		t.Logf("unmatched fixture examples: %d", len(unmatched))
@@ -57,7 +53,7 @@ func TestDatakitFixturesWithTypeInfoMatchRegexp(t *testing.T) {
 	for _, fixture := range fixtures {
 		fixture := fixture
 		t.Run(fixture.name, func(t *testing.T) {
-			assertTypedRunParity(t, fixture.current, fixture.regexpOnly, fixture.line, true)
+			assertTypedRunParity(t, fixture.matcher, fixture.line, true)
 		})
 	}
 }
@@ -70,23 +66,10 @@ func BenchmarkDatakitFixtures(b *testing.B) {
 
 	for _, fixture := range fixtures {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.Run(fixture.line, true)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.Run(fixture.line, true)
+				ret, err := fixture.matcher.Run(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -106,23 +89,10 @@ func BenchmarkDatakitFixturesWithTypeInfo(b *testing.B) {
 
 	for _, fixture := range fixtures {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.RunWithTypeInfo(fixture.line, true)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.RunWithTypeInfo(fixture.line, true)
+				ret, err := fixture.matcher.RunWithTypeInfo(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -134,47 +104,17 @@ func BenchmarkDatakitFixturesWithTypeInfo(b *testing.B) {
 	}
 }
 
-func BenchmarkDatakitPipelineFirstMatchRegexpPath(b *testing.B) {
-	examples := loadDatakitPipelineExamples(b)
-	if len(examples) == 0 {
-		b.Fatal("expected datakit pipeline examples")
+func mustDatakitFixtureByName(t testing.TB, name string) datakitMatchedFixture {
+	t.Helper()
+
+	fixtures, _ := loadMatchedDatakitFixtures(t)
+	for _, fixture := range fixtures {
+		if fixture.name == name {
+			return fixture
+		}
 	}
-
-	b.Run("prefilter", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			example := examples[i%len(examples)]
-			idx, ret, _, err := firstMatchingPattern(example.line, example.pipeline, true)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if idx < 0 || len(ret) == 0 {
-				b.Fatal("expected match")
-			}
-		}
-	})
-
-	b.Run("no_prefilter", func(b *testing.B) {
-		withoutPrefilter := make([]datakitPipelineExample, len(examples))
-		for i, example := range examples {
-			withoutPrefilter[i] = datakitPipelineExample{
-				name:     example.name,
-				line:     example.line,
-				pipeline: cloneCompiledPipelineWithoutRegexpPrefilter(example.pipeline),
-			}
-		}
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			example := withoutPrefilter[i%len(withoutPrefilter)]
-			idx, ret, _, err := firstMatchingPattern(example.line, example.pipeline, true)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if idx < 0 || len(ret) == 0 {
-				b.Fatal("expected match")
-			}
-		}
-	})
+	t.Fatalf("datakit fixture %q not found", name)
+	return datakitMatchedFixture{}
 }
 
 func loadMatchedDatakitFixtures(t testing.TB) ([]datakitMatchedFixture, []string) {
@@ -214,37 +154,6 @@ func loadMatchedDatakitFixtures(t testing.TB) ([]datakitMatchedFixture, []string
 	return fixtures, unmatched
 }
 
-func loadDatakitPipelineExamples(t testing.TB) []datakitPipelineExample {
-	t.Helper()
-
-	cases := loadDatakitFixtureCases(t)
-	examples := make([]datakitPipelineExample, 0, len(cases))
-
-	for _, c := range cases {
-		for pipelineName, script := range c.Pipelines {
-			compiled, err := compileDatakitPipeline(script)
-			if err != nil {
-				t.Fatalf("%s/%s compile pipeline: %v", c.Collector, pipelineName, err)
-			}
-			if len(compiled.patterns) == 0 {
-				continue
-			}
-
-			for exampleGroup, group := range c.Examples {
-				for exampleName, line := range group {
-					examples = append(examples, datakitPipelineExample{
-						name:     sanitizeFixtureName(c.Collector + "/" + pipelineName + "/" + exampleGroup + "/" + exampleName),
-						line:     line,
-						pipeline: compiled,
-					})
-				}
-			}
-		}
-	}
-
-	return examples
-}
-
 func compileDatakitPipeline(script string) (*datakitCompiledPipeline, error) {
 	patterns := CopyDefalutPatterns()
 	lines := strings.Split(script, "\n")
@@ -273,35 +182,29 @@ func compileDatakitPipeline(script string) (*datakitCompiledPipeline, error) {
 			if len(args) == 0 {
 				continue
 			}
-			current, regexpOnly, err := compileDatakitPattern(args[0], patterns)
+			matcher, err := compileDatakitPattern(args[0], patterns)
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, datakitCompiledPattern{
-				pattern:    args[0],
-				current:    current,
-				regexpOnly: regexpOnly,
+				pattern: args[0],
+				matcher: matcher,
 			})
 		}
 	}
 
-	currentSet, err := buildDatakitMatcherSet(out, false)
-	if err != nil {
-		return nil, err
-	}
-	regexpSet, err := buildDatakitMatcherSet(out, true)
+	set, err := buildDatakitMatcherSet(out)
 	if err != nil {
 		return nil, err
 	}
 
 	return &datakitCompiledPipeline{
-		patterns:   out,
-		currentSet: currentSet,
-		regexpSet:  regexpSet,
+		patterns: out,
+		set:      set,
 	}, nil
 }
 
-func compileDatakitPattern(pattern string, patterns map[string]string) (*GrokRegexp, *GrokRegexp, error) {
+func compileDatakitPattern(pattern string, patterns map[string]string) (*GrokRegexp, error) {
 	snapshot := make(map[string]string, len(patterns))
 	for k, v := range patterns {
 		snapshot[k] = v
@@ -309,90 +212,51 @@ func compileDatakitPattern(pattern string, patterns map[string]string) (*GrokReg
 
 	denorm, errs := DenormalizePatternsFromMap(snapshot)
 	if len(errs) != 0 {
-		return nil, nil, fmt.Errorf("denormalize %q: %v", pattern, errs)
+		return nil, fmt.Errorf("denormalize %q: %v", pattern, errs)
 	}
 
-	storage := PatternStorage{denorm}
-	current, err := CompilePattern(pattern, storage)
-	if err != nil {
-		return nil, nil, err
-	}
-	regexpOnly, err := CompilePattern(pattern, storage)
-	if err != nil {
-		return nil, nil, err
-	}
-	regexpOnly.fastMatcher = nil
-	return current, regexpOnly, nil
+	return CompilePattern(pattern, PatternStorage{denorm})
 }
 
 func matchDatakitExample(name string, collector string, line string, pipeline *datakitCompiledPipeline) (datakitMatchedFixture, bool, error) {
-	currentIdx, currentRet, currentG, err := firstMatchingPattern(line, pipeline, false)
+	idx, _, g, err := firstMatchingPattern(line, pipeline)
 	if err != nil {
 		return datakitMatchedFixture{}, false, err
 	}
-	regexpIdx, regexpRet, regexpG, err := firstMatchingPattern(line, pipeline, true)
-	if err != nil {
-		return datakitMatchedFixture{}, false, err
-	}
-
-	if currentIdx != regexpIdx {
-		return datakitMatchedFixture{}, false, fmt.Errorf("match order diverged: fast=%d regexp=%d", currentIdx, regexpIdx)
-	}
-	if currentIdx < 0 {
+	if idx < 0 {
 		return datakitMatchedFixture{}, false, nil
-	}
-	if !reflect.DeepEqual(currentRet, regexpRet) {
-		return datakitMatchedFixture{}, false, fmt.Errorf("match result diverged on pattern %q", pipeline.patterns[currentIdx].pattern)
 	}
 
 	return datakitMatchedFixture{
-		name:       name,
-		collector:  collector,
-		pattern:    pipeline.patterns[currentIdx].pattern,
-		line:       line,
-		current:    currentG,
-		regexpOnly: regexpG,
+		name:      name,
+		collector: collector,
+		pattern:   pipeline.patterns[idx].pattern,
+		line:      line,
+		matcher:   g,
 	}, true, nil
 }
 
-func firstMatchingPattern(line string, pipeline *datakitCompiledPipeline, regexpOnly bool) (int, []string, *GrokRegexp, error) {
-	if pipeline == nil {
+func firstMatchingPattern(line string, pipeline *datakitCompiledPipeline) (int, []string, *GrokRegexp, error) {
+	if pipeline == nil || pipeline.set == nil {
 		return -1, nil, nil, nil
 	}
 
-	set := pipeline.currentSet
-	if regexpOnly {
-		set = pipeline.regexpSet
-	}
-	if set == nil {
-		return -1, nil, nil, nil
-	}
-
-	idx, ret, err := set.runFirstIndex(line, true)
+	idx, ret, err := pipeline.set.runFirstIndex(line, true)
 	if err == ErrMismatch {
 		return -1, nil, nil, nil
 	}
 	if err != nil {
 		return -1, nil, nil, err
 	}
-	pattern := pipeline.patterns[idx]
-	g := pattern.current
-	if regexpOnly {
-		g = pattern.regexpOnly
-	}
-	return idx, ret, g, nil
+	return idx, ret, pipeline.patterns[idx].matcher, nil
 }
 
-func buildDatakitMatcherSet(patterns []datakitCompiledPattern, regexpOnly bool) (*MatcherSet, error) {
+func buildDatakitMatcherSet(patterns []datakitCompiledPattern) (*MatcherSet, error) {
 	items := make([]MatcherSetPattern, 0, len(patterns))
 	for idx, pattern := range patterns {
-		g := pattern.current
-		if regexpOnly {
-			g = pattern.regexpOnly
-		}
 		items = append(items, MatcherSetPattern{
 			ID:      strconv.Itoa(idx),
-			Matcher: g,
+			Matcher: pattern.matcher,
 		})
 	}
 	return NewMatcherSet(items)
@@ -417,17 +281,17 @@ func BenchmarkDatakitPipelineDispatch(b *testing.B) {
 						b.Run("matcher_set", func(b *testing.B) {
 							b.ReportAllocs()
 							for i := 0; i < b.N; i++ {
-								_, _, err := compiled.currentSet.runFirstIndex(line, true)
+								_, _, err := compiled.set.runFirstIndex(line, true)
 								if err != nil {
 									b.Fatal(err)
 								}
 							}
 						})
 						b.Run("matcher_set_reuse", func(b *testing.B) {
-							buf := make([]string, 0, compiled.currentSet.MatchCount())
+							buf := make([]string, 0, compiled.set.MatchCount())
 							b.ReportAllocs()
 							for i := 0; i < b.N; i++ {
-								_, _, err := compiled.currentSet.runFirstIndexTo(line, true, buf)
+								_, _, err := compiled.set.runFirstIndexTo(line, true, buf)
 								if err != nil {
 									b.Fatal(err)
 								}
@@ -438,7 +302,7 @@ func BenchmarkDatakitPipelineDispatch(b *testing.B) {
 							for i := 0; i < b.N; i++ {
 								found := false
 								for _, pattern := range compiled.patterns {
-									ret, err := pattern.current.Run(line, true)
+									ret, err := pattern.matcher.Run(line, true)
 									if err == nil {
 										if len(ret) == 0 {
 											b.Fatal("empty result")
@@ -462,51 +326,6 @@ func BenchmarkDatakitPipelineDispatch(b *testing.B) {
 		nextPipeline:
 		}
 	}
-}
-
-func cloneCompiledPatternsWithoutRegexpPrefilter(src []datakitCompiledPattern) []datakitCompiledPattern {
-	out := make([]datakitCompiledPattern, len(src))
-	copy(out, src)
-	for i := range out {
-		out[i].current = cloneGrokWithoutRegexpPrefilter(out[i].current)
-		out[i].regexpOnly = cloneGrokWithoutRegexpPrefilter(out[i].regexpOnly)
-	}
-	return out
-}
-
-func cloneCompiledPipelineWithoutRegexpPrefilter(src *datakitCompiledPipeline) *datakitCompiledPipeline {
-	if src == nil {
-		return nil
-	}
-	patterns := cloneCompiledPatternsWithoutRegexpPrefilter(src.patterns)
-	currentSet, err := buildDatakitMatcherSet(patterns, false)
-	if err != nil {
-		panic(err)
-	}
-	regexpSet, err := buildDatakitMatcherSet(patterns, true)
-	if err != nil {
-		panic(err)
-	}
-	return &datakitCompiledPipeline{
-		patterns:   patterns,
-		currentSet: currentSet,
-		regexpSet:  regexpSet,
-	}
-}
-
-func cloneGrokWithoutRegexpPrefilter(g *GrokRegexp) *GrokRegexp {
-	if g == nil {
-		return nil
-	}
-	clone := *g
-	clone.prefilter = nil
-	clone.multiFilter = nil
-	clone.filter = nil
-	clone.requiredPrefix = ""
-	clone.requiredSuffix = ""
-	clone.requiredLiterals = nil
-	clone.minMatchLength = 0
-	return &clone
 }
 
 func extractPipelineQuotedArgs(line string) ([]string, error) {

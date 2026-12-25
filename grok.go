@@ -1,4 +1,4 @@
-// Package grok used to parses grok patterns in Go
+// Package grok parses grok patterns in Go using the standard library regexp engine.
 package grok
 
 import (
@@ -7,13 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
 
-// Denormalized patterns as regular expressions.
-
+// SubMatchName maps named capture fields to their regexp submatch indexes.
 type SubMatchName struct {
 	name []string
 
@@ -21,23 +19,14 @@ type SubMatchName struct {
 	subexpCount int
 }
 
+// GrokRegexp is a compiled grok pattern backed by Go's regexp.Regexp.
 type GrokRegexp struct {
-	grokPattern      *GrokPattern
-	re               *regexp.Regexp
-	filter           *regexpFilter
-	subMatchNames    SubMatchName
-	nameIndex        map[string]int
-	valueKinds       []valueKind
-	fastMatcher      *structuredMatcher
-	prefilter        *regexpPrefilter
-	multiFilter      multiPatternFilter
-	requiredPrefix   string
-	requiredSuffix   string
-	requiredLiterals []string
-	minMatchLength   int
-	patternHash      uint64
-
-	fastPathDisabled uint32
+	grokPattern   *GrokPattern
+	re            *regexp.Regexp
+	subMatchNames SubMatchName
+	nameIndex     map[string]int
+	valueKinds    []valueKind
+	patternHash   uint64
 }
 
 type RunPath uint8
@@ -126,7 +115,7 @@ var ErrNotCompiled = errors.New("not compiled")
 var ErrMismatch = errors.New("mismatch")
 
 func (g *GrokRegexp) GetValByName(k string, val []string) (string, bool) {
-	if len(val) != len(g.subMatchNames.name) {
+	if g == nil || len(val) != len(g.subMatchNames.name) {
 		return "", false
 	}
 	if i, ok := g.nameIndex[k]; ok {
@@ -135,11 +124,25 @@ func (g *GrokRegexp) GetValByName(k string, val []string) (string, bool) {
 	return "", false
 }
 
+// MatchNames returns a defensive copy of the compiled named-capture list.
+// Callers on hot paths that want to avoid allocations can index via MatchCount
+// and MatchName.
 func (g *GrokRegexp) MatchNames() []string {
-	return g.subMatchNames.name
+	if g == nil {
+		return nil
+	}
+	if len(g.subMatchNames.name) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(g.subMatchNames.name))
+	copy(out, g.subMatchNames.name)
+	return out
 }
 
 func (g *GrokRegexp) matchCount() int {
+	if g == nil {
+		return 0
+	}
 	return len(g.subMatchNames.name)
 }
 
@@ -152,7 +155,7 @@ func (g *GrokRegexp) newAnyBufferPool() *anyBufferPool {
 }
 
 func (g *GrokRegexp) GetValAnyByName(k string, val []any) (any, bool) {
-	if len(val) != len(g.subMatchNames.name) {
+	if g == nil || len(val) != len(g.subMatchNames.name) {
 		return "", false
 	}
 	if i, ok := g.nameIndex[k]; ok {
@@ -162,7 +165,7 @@ func (g *GrokRegexp) GetValAnyByName(k string, val []any) (any, bool) {
 }
 
 func (g *GrokRegexp) GetValCastByName(k string, val []string) (any, bool) {
-	if len(val) != len(g.subMatchNames.name) {
+	if g == nil || len(val) != len(g.subMatchNames.name) {
 		return nil, false
 	}
 	i, ok := g.nameIndex[k]
@@ -187,24 +190,15 @@ func (g *GrokRegexp) RunWithMeta(content string, trimSpace bool, meta *RunMeta) 
 
 func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string, meta *RunMeta) ([]string, error) {
 	g.initRunMeta(meta)
-	if g.fastMatcher != nil {
-		if g.fastPathIsDisabled() {
-			setRunFallback(meta, RunPathRegexp, FallbackFastPathDisabled)
-		} else {
-			result := ensureStringBuffer(dst, len(g.subMatchNames.name))
-			budget := newStructuredMatchBudget(len(content), g.fastMatcher.budgetSteps)
-			if g.fastMatcher.match(result, content, trimSpace, &budget) {
-				setRunMetaPath(meta, RunPathFastPath)
-				setRunMetaWork(meta, budget.used)
-				return result, nil
-			}
-			setRunMetaWork(meta, budget.used)
-			if budget.exceeded {
-				setRunFallback(meta, RunPathFallback, FallbackBudgetExceeded)
-			} else {
-				setRunFallback(meta, RunPathFallback, FallbackFastPathMismatch)
-			}
+	if g == nil || g.re == nil {
+		return nil, ErrNotCompiled
+	}
+
+	if len(g.subMatchNames.name) == 0 {
+		if !g.re.MatchString(content) {
+			return nil, ErrMismatch
 		}
+		return ensureStringBuffer(dst, 0), nil
 	}
 
 	match, err := g.matchIndexes(content)
@@ -222,7 +216,7 @@ func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string,
 }
 
 func (g *GrokRegexp) WithTypeInfo() bool {
-	return len(g.grokPattern.varbType) > 0
+	return g != nil && g.grokPattern != nil && len(g.grokPattern.varbType) > 0
 }
 
 func (g *GrokRegexp) RunWithTypeInfo(content string, trimSpace bool) ([]any, error) {
@@ -239,24 +233,15 @@ func (g *GrokRegexp) RunWithTypeInfoWithMeta(content string, trimSpace bool, met
 
 func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, dst []any, meta *RunMeta) ([]any, error) {
 	g.initRunMeta(meta)
-	if g.fastMatcher != nil {
-		if g.fastPathIsDisabled() {
-			setRunFallback(meta, RunPathRegexp, FallbackFastPathDisabled)
-		} else {
-			castDst := ensureTypedBuffer(dst, g.valueKinds)
-			budget := newStructuredMatchBudget(len(content), g.fastMatcher.budgetSteps)
-			if g.fastMatcher.matchTyped(castDst, content, trimSpace, g.valueKinds, &budget) {
-				setRunMetaPath(meta, RunPathFastPath)
-				setRunMetaWork(meta, budget.used)
-				return castDst, nil
-			}
-			setRunMetaWork(meta, budget.used)
-			if budget.exceeded {
-				setRunFallback(meta, RunPathFallback, FallbackBudgetExceeded)
-			} else {
-				setRunFallback(meta, RunPathFallback, FallbackFastPathMismatch)
-			}
+	if g == nil || g.re == nil {
+		return nil, ErrNotCompiled
+	}
+
+	if len(g.subMatchNames.name) == 0 {
+		if !g.re.MatchString(content) {
+			return nil, ErrMismatch
 		}
+		return ensureAnyBuffer(dst, 0), nil
 	}
 
 	match, err := g.matchIndexes(content)
@@ -264,7 +249,7 @@ func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, d
 		return nil, err
 	}
 
-	castDst := ensureTypedBuffer(dst, g.valueKinds)
+	castDst := ensureAnyBuffer(dst, len(g.subMatchNames.name))
 
 	for i := range g.subMatchNames.name {
 		raw := extractMatch(content, match, g.subMatchNames.subexpIndex[i], trimSpace)
@@ -275,63 +260,41 @@ func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, d
 }
 
 func (g *GrokRegexp) PatternHash() uint64 {
+	if g == nil {
+		return 0
+	}
 	return g.patternHash
 }
 
-func (g *GrokRegexp) DisableFastPath() {
-	atomic.StoreUint32(&g.fastPathDisabled, 1)
-}
+// DisableFastPath is a deprecated no-op retained for API compatibility.
+// GrokRegexp always executes via Go's standard regexp engine.
+func (g *GrokRegexp) DisableFastPath() {}
 
+// FastPathDisabled is deprecated and retained for API compatibility.
+// It always returns true because GrokRegexp always uses Go's standard regexp engine.
 func (g *GrokRegexp) FastPathDisabled() bool {
-	return g.fastPathIsDisabled()
-}
-
-func (g *GrokRegexp) fastPathIsDisabled() bool {
-	return atomic.LoadUint32(&g.fastPathDisabled) != 0
+	return true
 }
 
 func (g *GrokRegexp) initRunMeta(meta *RunMeta) {
 	if meta == nil {
 		return
 	}
+	var patternHash uint64
+	if g != nil {
+		patternHash = g.patternHash
+	}
 	*meta = RunMeta{
-		Path:        RunPathRegexp,
-		PatternHash: g.patternHash,
+		Path:           RunPathRegexp,
+		FallbackReason: FallbackNone,
+		PatternHash:    patternHash,
+		WorkUnits:      0,
 	}
-}
-
-func setRunMetaPath(meta *RunMeta, path RunPath) {
-	if meta != nil {
-		meta.Path = path
-	}
-}
-
-func setRunMetaWork(meta *RunMeta, work int) {
-	if meta != nil {
-		meta.WorkUnits = work
-	}
-}
-
-func setRunFallback(meta *RunMeta, path RunPath, reason FallbackReason) {
-	if meta == nil {
-		return
-	}
-	meta.Path = path
-	meta.FallbackReason = reason
 }
 
 func (g *GrokRegexp) matchIndexes(content string) ([]int, error) {
-	if g.re == nil {
+	if g == nil || g.re == nil {
 		return nil, ErrNotCompiled
-	}
-	if g.multiFilter != nil && !g.multiFilter.MatchString(content) {
-		return nil, ErrMismatch
-	}
-	if g.prefilter != nil && g.prefilter.rejects(content) {
-		return nil, ErrMismatch
-	}
-	if g.filter != nil && !g.filter.re.MatchString(content) {
-		return nil, ErrMismatch
 	}
 
 	match := g.re.FindStringSubmatchIndex(content)
@@ -359,19 +322,17 @@ func extractMatch(content string, match []int, idx int, trimSpace bool) string {
 }
 
 func ensureStringBuffer(dst []string, size int) []string {
-	return clearStringBuffer(dst, size)
+	if cap(dst) < size {
+		return make([]string, size)
+	}
+	return dst[:size]
 }
 
 func ensureAnyBuffer(dst []any, size int) []any {
-	return clearAnyBuffer(dst, size)
-}
-
-func ensureTypedBuffer(dst []any, kinds []valueKind) []any {
-	dst = clearAnyBuffer(dst, len(kinds))
-	for i := range dst {
-		dst[i], _ = castValue("", kinds[i])
+	if cap(dst) < size {
+		return make([]any, size)
 	}
-	return dst
+	return dst[:size]
 }
 
 func newStringBufferPool(size int) *stringBufferPool {

@@ -1,9 +1,6 @@
 package grok
 
-import (
-	"reflect"
-	"testing"
-)
+import "testing"
 
 type realisticPatternCase struct {
 	name    string
@@ -12,10 +9,9 @@ type realisticPatternCase struct {
 }
 
 type realisticPatternFixture struct {
-	name       string
-	line       string
-	current    *GrokRegexp
-	regexpOnly *GrokRegexp
+	name    string
+	line    string
+	matcher *GrokRegexp
 }
 
 func loadRealisticPatternCases() []realisticPatternCase {
@@ -84,20 +80,14 @@ func loadRealisticPatternFixtures(t testing.TB) []realisticPatternFixture {
 	cases := loadRealisticPatternCases()
 	fixtures := make([]realisticPatternFixture, 0, len(cases))
 	for _, tc := range cases {
-		current, err := CompilePattern(tc.pattern, PatternStorage{denorm})
+		matcher, err := CompilePattern(tc.pattern, PatternStorage{denorm})
 		if err != nil {
-			t.Fatalf("%s compile current: %v", tc.name, err)
+			t.Fatalf("%s compile: %v", tc.name, err)
 		}
-		regexpOnly, err := CompilePattern(tc.pattern, PatternStorage{denorm})
-		if err != nil {
-			t.Fatalf("%s compile regexp: %v", tc.name, err)
-		}
-		regexpOnly.fastMatcher = nil
 		fixtures = append(fixtures, realisticPatternFixture{
-			name:       tc.name,
-			line:       tc.line,
-			current:    current,
-			regexpOnly: regexpOnly,
+			name:    tc.name,
+			line:    tc.line,
+			matcher: matcher,
 		})
 	}
 	return fixtures
@@ -105,11 +95,12 @@ func loadRealisticPatternFixtures(t testing.TB) []realisticPatternFixture {
 
 func TestRealisticPatternsMatchRegexp(t *testing.T) {
 	for _, fixture := range loadRealisticPatternFixtures(t) {
-		fastRet, fastErr := fixture.current.Run(fixture.line, true)
-		regexpRet, regexpErr := fixture.regexpOnly.Run(fixture.line, true)
-		if fastErr != regexpErr || !reflect.DeepEqual(fastRet, regexpRet) {
-			t.Fatalf("%s diverged: fast=%v/%v regexp=%v/%v", fixture.name, fastRet, fastErr, regexpRet, regexpErr)
-		}
+		t.Run(fixture.name, func(t *testing.T) {
+			assertRunParity(t, fixture.matcher, fixture.line, true)
+			if _, err := fixture.matcher.Run(fixture.line, true); err != nil {
+				t.Fatalf("%s did not match: %v", fixture.name, err)
+			}
+		})
 	}
 }
 
@@ -162,7 +153,7 @@ func TestRealisticPatternsMutationParity(t *testing.T) {
 		lines := append([]string{fixture.line, fixture.line + "\n"}, extraLines[fixture.name]...)
 		for idx, line := range lines {
 			t.Run(fixture.name, func(t *testing.T) {
-				assertRunParity(t, fixture.current, fixture.regexpOnly, line, idx != 0)
+				assertRunParity(t, fixture.matcher, line, idx != 0)
 			})
 		}
 	}
@@ -176,10 +167,10 @@ func BenchmarkRealisticPatterns(b *testing.B) {
 
 	for _, fixture := range fixtures {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name+"/run", func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.Run(fixture.line, true)
+				ret, err := fixture.matcher.Run(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -188,23 +179,11 @@ func BenchmarkRealisticPatterns(b *testing.B) {
 				}
 			}
 		})
-		b.Run(fixture.name+"/fast_reuse", func(b *testing.B) {
-			buf := make([]string, 0, fixture.current.MatchCount())
+		b.Run(fixture.name+"/reuse", func(b *testing.B) {
+			buf := make([]string, 0, fixture.matcher.MatchCount())
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.RunTo(fixture.line, true, buf)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.Run(fixture.line, true)
+				ret, err := fixture.matcher.RunTo(fixture.line, true, buf)
 				if err != nil {
 					b.Fatal(err)
 				}

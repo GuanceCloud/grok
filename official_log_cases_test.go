@@ -11,11 +11,10 @@ type officialLogCase struct {
 }
 
 type officialLogFixture struct {
-	name       string
-	source     string
-	line       string
-	current    *GrokRegexp
-	regexpOnly *GrokRegexp
+	name    string
+	source  string
+	line    string
+	matcher *GrokRegexp
 }
 
 func loadOfficialLogCases() []officialLogCase {
@@ -112,22 +111,16 @@ func loadOfficialLogFixtures(t testing.TB) []officialLogFixture {
 			t.Fatalf("%s denormalize: %v", tc.name, errs)
 		}
 
-		current, err := CompilePattern(tc.pattern, PatternStorage{denorm})
+		matcher, err := CompilePattern(tc.pattern, PatternStorage{denorm})
 		if err != nil {
-			t.Fatalf("%s compile current: %v", tc.name, err)
+			t.Fatalf("%s compile: %v", tc.name, err)
 		}
-		regexpOnly, err := CompilePattern(tc.pattern, PatternStorage{denorm})
-		if err != nil {
-			t.Fatalf("%s compile regexp: %v", tc.name, err)
-		}
-		regexpOnly.fastMatcher = nil
 
 		fixtures = append(fixtures, officialLogFixture{
-			name:       tc.name,
-			source:     tc.source,
-			line:       tc.line,
-			current:    current,
-			regexpOnly: regexpOnly,
+			name:    tc.name,
+			source:  tc.source,
+			line:    tc.line,
+			matcher: matcher,
 		})
 	}
 	return fixtures
@@ -136,8 +129,8 @@ func loadOfficialLogFixtures(t testing.TB) []officialLogFixture {
 func TestOfficialLogCasesMatchRegexp(t *testing.T) {
 	for _, fixture := range loadOfficialLogFixtures(t) {
 		t.Run(fixture.name, func(t *testing.T) {
-			assertRunParity(t, fixture.current, fixture.regexpOnly, fixture.line, true)
-			if _, err := fixture.current.Run(fixture.line, true); err != nil {
+			assertRunParity(t, fixture.matcher, fixture.line, true)
+			if _, err := fixture.matcher.Run(fixture.line, true); err != nil {
 				t.Fatalf("%s fixture from %s did not match: %v", fixture.name, fixture.source, err)
 			}
 		})
@@ -147,7 +140,7 @@ func TestOfficialLogCasesMatchRegexp(t *testing.T) {
 func TestOfficialLogCasesWithTypeInfoMatchRegexp(t *testing.T) {
 	for _, fixture := range loadOfficialLogFixtures(t) {
 		t.Run(fixture.name, func(t *testing.T) {
-			assertTypedRunParity(t, fixture.current, fixture.regexpOnly, fixture.line, true)
+			assertTypedRunParity(t, fixture.matcher, fixture.line, true)
 		})
 	}
 }
@@ -155,22 +148,10 @@ func TestOfficialLogCasesWithTypeInfoMatchRegexp(t *testing.T) {
 func BenchmarkOfficialLogCases(b *testing.B) {
 	for _, fixture := range loadOfficialLogFixtures(b) {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.Run(fixture.line, true)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.Run(fixture.line, true)
+				ret, err := fixture.matcher.Run(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -185,22 +166,10 @@ func BenchmarkOfficialLogCases(b *testing.B) {
 func BenchmarkOfficialLogCasesWithTypeInfo(b *testing.B) {
 	for _, fixture := range loadOfficialLogFixtures(b) {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.RunWithTypeInfo(fixture.line, true)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.RunWithTypeInfo(fixture.line, true)
+				ret, err := fixture.matcher.RunWithTypeInfo(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}

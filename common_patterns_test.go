@@ -1,9 +1,6 @@
 package grok
 
-import (
-	"reflect"
-	"testing"
-)
+import "testing"
 
 type commonPatternCase struct {
 	name     string
@@ -13,11 +10,10 @@ type commonPatternCase struct {
 }
 
 type commonPatternFixture struct {
-	name       string
-	pattern    string
-	line       string
-	current    *GrokRegexp
-	regexpOnly *GrokRegexp
+	name    string
+	pattern string
+	line    string
+	matcher *GrokRegexp
 }
 
 func loadCommonPatternCases() []commonPatternCase {
@@ -135,22 +131,16 @@ func loadCommonPatternFixtures(t testing.TB) []commonPatternFixture {
 			t.Fatalf("%s denormalize: %v", tc.name, errs)
 		}
 
-		current, err := CompilePattern(tc.pattern, PatternStorage{denorm})
+		matcher, err := CompilePattern(tc.pattern, PatternStorage{denorm})
 		if err != nil {
-			t.Fatalf("%s compile current: %v", tc.name, err)
+			t.Fatalf("%s compile: %v", tc.name, err)
 		}
-		regexpOnly, err := CompilePattern(tc.pattern, PatternStorage{denorm})
-		if err != nil {
-			t.Fatalf("%s compile regexp: %v", tc.name, err)
-		}
-		regexpOnly.fastMatcher = nil
 
 		fixtures = append(fixtures, commonPatternFixture{
-			name:       tc.name,
-			pattern:    tc.pattern,
-			line:       tc.line,
-			current:    current,
-			regexpOnly: regexpOnly,
+			name:    tc.name,
+			pattern: tc.pattern,
+			line:    tc.line,
+			matcher: matcher,
 		})
 	}
 	return fixtures
@@ -162,26 +152,17 @@ func TestCommonComposedPatternsMatchRegexp(t *testing.T) {
 		t.Fatal("expected common pattern fixtures")
 	}
 
-	fastCount := 0
 	for _, fixture := range fixtures {
-		if fixture.current.fastMatcher != nil {
-			fastCount++
-		}
-		fastRet, fastErr := fixture.current.Run(fixture.line, true)
-		regexpRet, regexpErr := fixture.regexpOnly.Run(fixture.line, true)
-		if !reflect.DeepEqual(fastRet, regexpRet) || fastErr != regexpErr {
-			t.Fatalf("%s diverged: fast=%v/%v regexp=%v/%v", fixture.name, fastRet, fastErr, regexpRet, regexpErr)
-		}
-		if fastErr != nil {
-			t.Fatalf("%s fixture line did not match: %v", fixture.name, fastErr)
-		}
-		if len(fastRet) == 0 {
-			t.Fatalf("%s fixture line matched with empty result", fixture.name)
-		}
-	}
-
-	if fastCount < len(fixtures)/2 {
-		t.Fatalf("expected at least half of common patterns to use fast matcher, got %d/%d", fastCount, len(fixtures))
+		t.Run(fixture.name, func(t *testing.T) {
+			assertRunParity(t, fixture.matcher, fixture.line, true)
+			ret, err := fixture.matcher.Run(fixture.line, true)
+			if err != nil {
+				t.Fatalf("%s fixture line did not match: %v", fixture.name, err)
+			}
+			if len(ret) == 0 {
+				t.Fatalf("%s fixture line matched with empty result", fixture.name)
+			}
+		})
 	}
 }
 
@@ -193,33 +174,16 @@ func TestCommonComposedPatternsWithTypeInfoMatchRegexp(t *testing.T) {
 
 	for _, fixture := range fixtures {
 		t.Run(fixture.name, func(t *testing.T) {
-			assertTypedRunParity(t, fixture.current, fixture.regexpOnly, fixture.line, true)
+			assertTypedRunParity(t, fixture.matcher, fixture.line, true)
 		})
 	}
 }
 
-func TestControllerRuntimePatternUsesFastMatcher(t *testing.T) {
-	fixtures := loadCommonPatternFixtures(t)
-	for _, fixture := range fixtures {
-		if fixture.name != "k8s_controller_runtime" {
-			continue
-		}
-		if fixture.current.fastMatcher == nil {
-			t.Fatal("expected controller-runtime pattern to use structured fast matcher")
-		}
-		return
-	}
-	t.Fatal("expected controller-runtime fixture")
-}
-
-func TestCustomAliasNginxErrorUsesRunner(t *testing.T) {
+func TestCustomAliasNginxError(t *testing.T) {
 	fixtures := loadCommonPatternFixtures(t)
 	for _, fixture := range fixtures {
 		if fixture.name != "custom_alias_nginx_error" {
 			continue
-		}
-		if fixture.current.fastMatcher == nil || fixture.current.fastMatcher.nginxErrorRunner == nil {
-			t.Fatalf("expected custom nginx error pattern to use nginx error runner")
 		}
 		lines := []string{
 			fixture.line,
@@ -227,24 +191,18 @@ func TestCustomAliasNginxErrorUsesRunner(t *testing.T) {
 			`2026/04/22 10:11:12 [error] upstream timed out while reading response header from upstream, client: , server: gateway.local, request: "GET /api/orders HTTP/1.1", host: "demo.local"`,
 		}
 		for _, line := range lines {
-			assertRunParity(t, fixture.current, fixture.regexpOnly, line, true)
+			assertRunParity(t, fixture.matcher, line, true)
 		}
 		return
 	}
 	t.Fatal("expected custom nginx error fixture")
 }
 
-func TestCustomAliasPostfixUsesRunner(t *testing.T) {
+func TestCustomAliasPostfix(t *testing.T) {
 	fixtures := loadCommonPatternFixtures(t)
 	for _, fixture := range fixtures {
 		if fixture.name != "custom_alias_postfix" {
 			continue
-		}
-		if fixture.current.fastMatcher == nil {
-			t.Fatalf("expected custom postfix pattern to use fast matcher")
-		}
-		if fixture.current.fastMatcher.postfixRunner == nil {
-			t.Fatalf("expected custom postfix pattern to use postfix runner, steps=%s", describeStructuredMatcherSteps(fixture.current.fastMatcher))
 		}
 		lines := []string{
 			fixture.line,
@@ -254,7 +212,7 @@ func TestCustomAliasPostfixUsesRunner(t *testing.T) {
 			`Apr 22 10:11:12 mail-01 postfix[0]: 3F4A2BC901: zero pid`,
 		}
 		for _, line := range lines {
-			assertRunParity(t, fixture.current, fixture.regexpOnly, line, true)
+			assertRunParity(t, fixture.matcher, line, true)
 		}
 		return
 	}
@@ -269,23 +227,10 @@ func BenchmarkCommonComposedPatternsWithTypeInfo(b *testing.B) {
 
 	for _, fixture := range fixtures {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.RunWithTypeInfo(fixture.line, true)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.RunWithTypeInfo(fixture.line, true)
+				ret, err := fixture.matcher.RunWithTypeInfo(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -305,23 +250,10 @@ func BenchmarkCommonComposedPatterns(b *testing.B) {
 
 	for _, fixture := range fixtures {
 		fixture := fixture
-		b.Run(fixture.name+"/fast", func(b *testing.B) {
+		b.Run(fixture.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				ret, err := fixture.current.Run(fixture.line, true)
-				if err != nil {
-					b.Fatal(err)
-				}
-				if len(ret) == 0 {
-					b.Fatal("empty result")
-				}
-			}
-		})
-
-		b.Run(fixture.name+"/regexp", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				ret, err := fixture.regexpOnly.Run(fixture.line, true)
+				ret, err := fixture.matcher.Run(fixture.line, true)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -2,13 +2,17 @@ package grok
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -17,6 +21,22 @@ const (
 	GTypeInt    = "int"
 	GTypeFloat  = "float"
 	GTypeBool   = "bool"
+)
+
+const (
+	maxCompiledRegexpCacheEntries  = 4096
+	maxCompiledRegexpCacheKeyBytes = 16 << 20
+	maxCachedRegexpBytes           = 256 << 10
+	maxDenormalizedPatternBytes    = 4 << 20
+	maxDenormalizedMapBytes        = 32 << 20
+	maxPatternExpansionDepth       = 128
+	maxPatternRefsPerPattern       = 100000
+	maxPatternFileLineBytes        = 4 << 20
+)
+
+var (
+	ErrPatternTooLarge = errors.New("pattern expansion exceeded max size limit")
+	ErrPatternTooDeep  = errors.New("pattern expansion exceeded max depth")
 )
 
 type GrokPattern struct {
@@ -34,14 +54,173 @@ type patternRef struct {
 
 type compiledRegexpMeta struct {
 	re            *regexp.Regexp
-	filter        *regexpFilter
 	subMatchNames SubMatchName
 	nameIndex     map[string]int
-	prefilter     *regexpPrefilter
-	multiFilter   multiPatternFilter
 }
 
-var compiledRegexpCache sync.Map
+type cachedRegexpSlot struct {
+	key  string
+	meta *compiledRegexpMeta
+	used uint32
+}
+
+type compileCall struct {
+	wg   sync.WaitGroup
+	meta *compiledRegexpMeta
+	err  error
+}
+
+type compiledRegexpCacheStore struct {
+	mu         sync.RWMutex
+	entries    map[string]int
+	slots      []cachedRegexpSlot
+	freeSlots  []int
+	hand       int
+	totalBytes int
+	inflight   map[string]*compileCall
+}
+
+func (c *compiledRegexpCacheStore) get(key string) (*compiledRegexpMeta, bool) {
+	c.mu.RLock()
+	idx, ok := c.entries[key]
+	if !ok {
+		c.mu.RUnlock()
+		return nil, false
+	}
+	meta := c.slots[idx].meta
+	atomic.StoreUint32(&c.slots[idx].used, 1)
+	c.mu.RUnlock()
+	return meta, true
+}
+
+func (c *compiledRegexpCacheStore) getOrCompile(key string) (*compiledRegexpMeta, error) {
+	if meta, ok := c.get(key); ok {
+		return meta, nil
+	}
+
+	cacheable := len(key) <= maxCachedRegexpBytes
+
+	c.mu.Lock()
+	if idx, ok := c.entries[key]; ok {
+		meta := c.slots[idx].meta
+		atomic.StoreUint32(&c.slots[idx].used, 1)
+		c.mu.Unlock()
+		return meta, nil
+	}
+	if !cacheable {
+		c.mu.Unlock()
+		return compileRegexpMeta(key)
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*compileCall)
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		call.wg.Wait()
+		return call.meta, call.err
+	}
+
+	call := &compileCall{}
+	call.wg.Add(1)
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	var (
+		meta *compiledRegexpMeta
+		err  error
+		done bool
+	)
+	defer func() {
+		if !done {
+			c.mu.Lock()
+			delete(c.inflight, key)
+			c.mu.Unlock()
+			call.wg.Done()
+		}
+	}()
+
+	meta, err = compileRegexpMeta(key)
+
+	c.mu.Lock()
+	delete(c.inflight, key)
+	if err == nil {
+		meta = c.putLocked(key, meta)
+	}
+	call.meta = meta
+	call.err = err
+	c.mu.Unlock()
+
+	done = true
+	call.wg.Done()
+	return meta, err
+}
+
+func (c *compiledRegexpCacheStore) putLocked(key string, meta *compiledRegexpMeta) *compiledRegexpMeta {
+	if c.entries == nil {
+		c.entries = make(map[string]int)
+	}
+	if idx, ok := c.entries[key]; ok {
+		atomic.StoreUint32(&c.slots[idx].used, 1)
+		return c.slots[idx].meta
+	}
+
+	keyBytes := len(key)
+	for len(c.entries) >= maxCompiledRegexpCacheEntries ||
+		(c.totalBytes+keyBytes > maxCompiledRegexpCacheKeyBytes && len(c.entries) > 0) {
+		c.evictOneLocked()
+	}
+
+	var idx int
+	if n := len(c.freeSlots); n > 0 {
+		idx = c.freeSlots[n-1]
+		c.freeSlots = c.freeSlots[:n-1]
+		c.slots[idx] = cachedRegexpSlot{key: key, meta: meta, used: 0}
+	} else {
+		idx = len(c.slots)
+		c.slots = append(c.slots, cachedRegexpSlot{key: key, meta: meta, used: 0})
+	}
+	c.entries[key] = idx
+	c.totalBytes += keyBytes
+	return meta
+}
+
+func (c *compiledRegexpCacheStore) evictOneLocked() {
+	n := len(c.slots)
+	if n == 0 || len(c.entries) == 0 {
+		return
+	}
+	for {
+		if c.hand >= n {
+			c.hand = 0
+		}
+		slot := &c.slots[c.hand]
+		idx := c.hand
+		c.hand++
+		if slot.meta == nil {
+			continue
+		}
+		if atomic.LoadUint32(&slot.used) != 0 {
+			atomic.StoreUint32(&slot.used, 0)
+			continue
+		}
+		delete(c.entries, slot.key)
+		c.totalBytes -= len(slot.key)
+		*slot = cachedRegexpSlot{}
+		c.freeSlots = append(c.freeSlots, idx)
+		return
+	}
+}
+
+func (c *compiledRegexpCacheStore) len() int {
+	c.mu.RLock()
+	n := len(c.entries)
+	c.mu.RUnlock()
+	return n
+}
+
+var compiledRegexpCache = compiledRegexpCacheStore{
+	entries: make(map[string]int),
+}
 
 type PatternStorageIface interface {
 	GetPattern(string) (*GrokPattern, bool)
@@ -52,8 +231,8 @@ type PatternStorage []map[string]*GrokPattern
 
 func (p PatternStorage) GetPattern(pattern string) (*GrokPattern, bool) {
 	for _, v := range p {
-		if gp, ok := v[pattern]; ok {
-			return gp, ok
+		if gp, ok := v[pattern]; ok && gp != nil {
+			return gp, true
 		}
 	}
 	return nil, false
@@ -61,24 +240,53 @@ func (p PatternStorage) GetPattern(pattern string) (*GrokPattern, bool) {
 
 func (p PatternStorage) SetPattern(patternAlias string, gp *GrokPattern) {
 	if len(p) > 0 {
+		if p[len(p)-1] == nil {
+			p[len(p)-1] = make(map[string]*GrokPattern)
+		}
 		p[len(p)-1][patternAlias] = gp
 	}
 }
 
 func (g *GrokPattern) Pattern() string {
+	if g == nil {
+		return ""
+	}
 	return g.pattern
 }
 
 func (g *GrokPattern) Denormalized() string {
+	if g == nil {
+		return ""
+	}
 	return g.denormalized
 }
 
 func (g *GrokPattern) TypedVar() map[string]string {
-	ret := map[string]string{}
+	if g == nil {
+		return map[string]string{}
+	}
+	ret := make(map[string]string, len(g.varbType))
 	for k, v := range g.varbType {
 		ret[k] = v
 	}
 	return ret
+}
+
+func cloneGrokPattern(gp *GrokPattern) *GrokPattern {
+	if gp == nil {
+		return nil
+	}
+	cloned := &GrokPattern{
+		pattern:      gp.pattern,
+		denormalized: gp.denormalized,
+	}
+	if len(gp.varbType) > 0 {
+		cloned.varbType = make(map[string]string, len(gp.varbType))
+		for k, v := range gp.varbType {
+			cloned.varbType[k] = v
+		}
+	}
+	return cloned
 }
 
 func isWordByte(b byte) bool {
@@ -119,6 +327,16 @@ func isPatternAlias(s string) bool {
 }
 
 func sanitizeAlias(alias string) string {
+	needsSanitize := false
+	for i := 0; i < len(alias); i++ {
+		if !isWordByte(alias[i]) {
+			needsSanitize = true
+			break
+		}
+	}
+	if !needsSanitize {
+		return alias
+	}
 	buf := make([]byte, len(alias))
 	for i := 0; i < len(alias); i++ {
 		if isWordByte(alias[i]) {
@@ -181,7 +399,7 @@ func parsePatternRef(spec string) (patternRef, bool, error) {
 }
 
 func normalizeAnonymousCaptures(raw string) string {
-	if len(raw) < 2 {
+	if len(raw) < 2 || strings.IndexByte(raw, '(') == -1 {
 		return raw
 	}
 
@@ -196,89 +414,89 @@ func normalizeAnonymousCaptures(raw string) string {
 	}
 
 	var builder strings.Builder
-	builder.Grow(len(raw))
+	rewrote := false
+	last := 0
 	inClass := false
 	classStart := false
-	inQuote := false
 
 	for i := 0; i < len(raw); i++ {
 		switch raw[i] {
 		case '\\':
-			builder.WriteByte(raw[i])
-			if i+1 < len(raw) {
-				i++
-				builder.WriteByte(raw[i])
-				switch raw[i] {
-				case 'Q':
-					inQuote = true
-				case 'E':
-					inQuote = false
+			if !inClass && i+1 < len(raw) && raw[i+1] == 'Q' {
+				end := strings.Index(raw[i+2:], `\E`)
+				if end < 0 {
+					if !rewrote {
+						return raw
+					}
+					builder.WriteString(raw[last:])
+					return builder.String()
 				}
-			}
-			if inClass {
-				classStart = false
-			}
-		case '[':
-			if inQuote {
-				builder.WriteByte(raw[i])
+				i += end + 3
 				continue
 			}
+			if i+1 < len(raw) {
+				i++
+			}
+			classStart = false
+		case '[':
 			if !inClass {
 				inClass = true
 				classStart = true
-			} else {
-				classStart = false
+				if i+1 < len(raw) && raw[i+1] == '^' {
+					i++
+				}
+				continue
 			}
-			builder.WriteByte(raw[i])
+			classStart = false
+			if n := posixClassLen(raw[i:]); n > 0 {
+				i += n - 1
+				continue
+			}
 		case ']':
-			if inQuote {
-				builder.WriteByte(raw[i])
-				continue
-			}
-			if inClass && isPOSIXClassClose(raw, i) {
-				builder.WriteByte(raw[i])
-				continue
-			}
 			if inClass && !classStart {
 				inClass = false
 			}
 			classStart = false
-			builder.WriteByte(raw[i])
 		case '(':
-			if inQuote || inClass || (i+1 < len(raw) && raw[i+1] == '?') {
-				builder.WriteByte(raw[i])
-				if inClass {
-					classStart = false
-				}
+			if inClass || (i+1 < len(raw) && raw[i+1] == '?') {
+				classStart = false
 				continue
 			}
-			builder.WriteString("(?:")
-		default:
-			builder.WriteByte(raw[i])
-			if inClass && !(classStart && raw[i] == '^') {
-				classStart = false
+			if !rewrote {
+				builder.Grow(len(raw) + 8)
+				rewrote = true
 			}
+			builder.WriteString(raw[last:i])
+			builder.WriteString("(?:")
+			last = i + 1
+		default:
+			classStart = false
 		}
 	}
 
+	if !rewrote {
+		return raw
+	}
+	builder.WriteString(raw[last:])
 	return builder.String()
 }
 
-func isPOSIXClassClose(raw string, close int) bool {
-	if close < 2 || raw[close-1] != ':' {
-		return false
+func posixClassLen(s string) int {
+	if len(s) < 5 || s[0] != '[' || s[1] != ':' {
+		return 0
 	}
-	open := close - 2
-	for open >= 0 && raw[open] != '[' {
-		open--
+	i := 2
+	if s[i] == '^' {
+		i++
 	}
-	if open < 0 || open+1 >= close {
-		return false
+	start := i
+	for i < len(s) && (('a' <= s[i] && s[i] <= 'z') || ('A' <= s[i] && s[i] <= 'Z')) {
+		i++
 	}
-	if raw[open+1] == '^' {
-		return open+2 < close
+	if i == start || i+1 >= len(s) || s[i] != ':' || s[i+1] != ']' {
+		return 0
 	}
-	return raw[open+1] == ':'
+	return i + 2
 }
 
 func walkPatternRefs(input string, fn func(start, end int, ref patternRef) error) error {
@@ -294,6 +512,15 @@ func walkPatternRefs(input string, fn func(start, end int, ref patternRef) error
 			return nil
 		}
 		end += start + 2
+
+		// Because end is the first '}' after start+2, any earlier '%{' before
+		// the last '%{' in input[start+2:end] cannot form a valid reference
+		// (names/aliases cannot contain '%' or '{'). Advance start to the
+		// innermost '%{' so nested refs like "%{bad%{WORD:x}}" are still found
+		// in a single O(N) pass.
+		if inner := strings.LastIndex(input[start+2:end], "%{"); inner >= 0 {
+			start += 2 + inner
+		}
 
 		ref, ok, err := parsePatternRef(input[start+2 : end])
 		if err != nil {
@@ -316,45 +543,91 @@ func walkPatternRefs(input string, fn func(start, end int, ref patternRef) error
 	return nil
 }
 
+func isNilStorage(s PatternStorageIface) bool {
+	if s == nil {
+		return true
+	}
+	rv := reflect.ValueOf(s)
+	return rv.Kind() == reflect.Ptr && rv.IsNil()
+}
+
+func lookupPatternInStorages(storages []PatternStorageIface, syntax string) (*GrokPattern, bool) {
+	for _, store := range storages {
+		if isNilStorage(store) {
+			continue
+		}
+		if gP, ok := store.GetPattern(syntax); ok && gP != nil {
+			return gP, true
+		}
+	}
+	return nil, false
+}
+
 // DenormalizePattern denormalizes the pattern to the regular expression.
 func DenormalizePattern(input string, denormalized ...PatternStorageIface) (
 	*GrokPattern, error,
 ) {
+	if len(input) > maxDenormalizedPatternBytes {
+		return nil, fmt.Errorf("%w: input exceeds %d bytes", ErrPatternTooLarge, maxDenormalizedPatternBytes)
+	}
+
 	input = normalizeAnonymousCaptures(input)
+	if len(input) > maxDenormalizedPatternBytes {
+		return nil, fmt.Errorf("%w: normalized pattern exceeds %d bytes", ErrPatternTooLarge, maxDenormalizedPatternBytes)
+	}
+
 	gPattern := &GrokPattern{
-		varbType: make(map[string]string),
-		pattern:  input,
+		pattern: input,
 	}
 
 	var builder strings.Builder
 	last := 0
+	outBytes := 0
+	refCount := 0
 
 	if err := walkPatternRefs(input, func(start, end int, ref patternRef) error {
-		if len(denormalized) == 0 {
-			return fmt.Errorf("no pattern found for %%{%s}", ref.syntax)
+		refCount++
+		if refCount > maxPatternRefsPerPattern {
+			return fmt.Errorf("%w: reference count exceeds %d", ErrPatternTooLarge, maxPatternRefsPerPattern)
 		}
 
-		gP, ok := denormalized[0].GetPattern(ref.syntax)
+		gP, ok := lookupPatternInStorages(denormalized, ref.syntax)
 		if !ok {
 			return fmt.Errorf("no pattern found for %%{%s}", ref.syntax)
 		}
 
-		for key, dtype := range gP.varbType {
-			if _, ok := gPattern.varbType[key]; !ok {
-				gPattern.varbType[key] = dtype
-			}
+		litLen := start - last
+		wrapperLen := 4 // "(?:" + ")"
+		if ref.alias != "" {
+			wrapperLen = 6 + len(ref.alias) // "(?P<" + alias + ">" + ")"
+		}
+		expandedLen := len(gP.denormalized)
+		remaining := maxDenormalizedPatternBytes - outBytes
+		if litLen > remaining || wrapperLen > remaining-litLen || expandedLen > remaining-litLen-wrapperLen {
+			return fmt.Errorf("%w: expanded pattern exceeds %d bytes", ErrPatternTooLarge, maxDenormalizedPatternBytes)
 		}
 
-		if ref.varType != "" {
-			switch ref.varType {
-			case GTypeString, GTypeStr:
-				gPattern.varbType[ref.alias] = GTypeStr
-			case GTypeInt:
-				gPattern.varbType[ref.alias] = GTypeInt
-			case GTypeFloat:
-				gPattern.varbType[ref.alias] = GTypeFloat
-			case GTypeBool:
-				gPattern.varbType[ref.alias] = GTypeBool
+		if len(gP.varbType) > 0 || ref.varType != "" {
+			if gPattern.varbType == nil {
+				gPattern.varbType = make(map[string]string, len(gP.varbType)+1)
+			}
+			for key, dtype := range gP.varbType {
+				if _, ok := gPattern.varbType[key]; !ok {
+					gPattern.varbType[key] = dtype
+				}
+			}
+
+			if ref.varType != "" {
+				switch ref.varType {
+				case GTypeString, GTypeStr:
+					gPattern.varbType[ref.alias] = GTypeStr
+				case GTypeInt:
+					gPattern.varbType[ref.alias] = GTypeInt
+				case GTypeFloat:
+					gPattern.varbType[ref.alias] = GTypeFloat
+				case GTypeBool:
+					gPattern.varbType[ref.alias] = GTypeBool
+				}
 			}
 		}
 
@@ -370,6 +643,7 @@ func DenormalizePattern(input string, denormalized ...PatternStorageIface) (
 			builder.WriteString(gP.denormalized)
 			builder.WriteString(")")
 		}
+		outBytes += litLen + wrapperLen + expandedLen
 		last = end
 		return nil
 	}); err != nil {
@@ -379,6 +653,11 @@ func DenormalizePattern(input string, denormalized ...PatternStorageIface) (
 	if last == 0 {
 		gPattern.denormalized = input
 		return gPattern, nil
+	}
+
+	tailLen := len(input) - last
+	if tailLen > maxDenormalizedPatternBytes-outBytes {
+		return nil, fmt.Errorf("%w: expanded pattern exceeds %d bytes", ErrPatternTooLarge, maxDenormalizedPatternBytes)
 	}
 
 	builder.WriteString(input[last:])
@@ -391,19 +670,21 @@ func CompilePattern(input string, denomalized PatternStorageIface) (*GrokRegexp,
 	if err != nil {
 		return nil, err
 	}
-	return compileDenormalizedPattern(gP, denomalized)
+	return compileDenormalizedPattern(gP)
 }
 
 func CompilePattern2(gP *GrokPattern, denomalized PatternStorageIface) (*GrokRegexp, error) {
-	return compileDenormalizedPattern(gP, nil)
+	return compileDenormalizedPattern(gP)
 }
 
-func compileDenormalizedPattern(gP *GrokPattern, storage PatternStorageIface) (*GrokRegexp, error) {
+func compileDenormalizedPattern(gP *GrokPattern) (*GrokRegexp, error) {
+	if gP == nil {
+		return nil, ErrNotCompiled
+	}
 	meta, err := loadCompiledRegexpMeta(gP.denormalized)
 	if err != nil {
 		return nil, err
 	}
-	requiredPrefix, requiredSuffix, requiredLiterals, minMatchLength := compilePatternPrefilterIR(gP.pattern, storage)
 
 	valueKinds := make([]valueKind, len(meta.subMatchNames.name))
 	for i, name := range meta.subMatchNames.name {
@@ -420,20 +701,12 @@ func compileDenormalizedPattern(gP *GrokPattern, storage PatternStorageIface) (*
 	}
 
 	return &GrokRegexp{
-		grokPattern:      gP,
-		re:               meta.re,
-		filter:           selectRegexpFilter(gP, meta.filter),
-		subMatchNames:    meta.subMatchNames,
-		nameIndex:        meta.nameIndex,
-		valueKinds:       valueKinds,
-		fastMatcher:      buildFastMatcher(gP, storage, meta),
-		prefilter:        meta.prefilter,
-		multiFilter:      meta.multiFilter,
-		requiredPrefix:   requiredPrefix,
-		requiredSuffix:   requiredSuffix,
-		requiredLiterals: requiredLiterals,
-		minMatchLength:   minMatchLength,
-		patternHash:      hashPattern(gP.pattern),
+		grokPattern:   gP,
+		re:            meta.re,
+		subMatchNames: meta.subMatchNames,
+		nameIndex:     meta.nameIndex,
+		valueKinds:    valueKinds,
+		patternHash:   hashPattern(gP.pattern),
 	}, nil
 }
 
@@ -444,16 +717,11 @@ func hashPattern(pattern string) uint64 {
 }
 
 func loadCompiledRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
-	if meta, ok := compiledRegexpCache.Load(denormalized); ok {
-		return meta.(*compiledRegexpMeta), nil
-	}
+	return compiledRegexpCache.getOrCompile(denormalized)
+}
 
+func compileRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
 	re, err := regexp.Compile(denormalized)
-	if err != nil {
-		return nil, err
-	}
-
-	multiFilter, err := compileMultiPatternFilter([]string{denormalized})
 	if err != nil {
 		return nil, err
 	}
@@ -481,80 +749,43 @@ func loadCompiledRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
 		subMatchNames.subexpIndex = append(subMatchNames.subexpIndex, i)
 	}
 
-	meta := &compiledRegexpMeta{
+	return &compiledRegexpMeta{
 		re:            re,
-		filter:        buildRegexpFilter(denormalized),
 		subMatchNames: subMatchNames,
 		nameIndex:     nameIndex,
-		prefilter:     buildRegexpPrefilter(denormalized, re),
-		multiFilter:   multiFilter,
-	}
-	actual, _ := compiledRegexpCache.LoadOrStore(denormalized, meta)
-	return actual.(*compiledRegexpMeta), nil
-}
-
-func selectRegexpFilter(gP *GrokPattern, filter *regexpFilter) *regexpFilter {
-	if shouldSkipRegexpFilter(gP, filter) {
-		return nil
-	}
-	return filter
-}
-
-func shouldSkipRegexpFilter(gP *GrokPattern, filter *regexpFilter) bool {
-	if gP == nil || filter == nil {
-		return false
-	}
-
-	greedyCaptures := countDenormalizedCaptureBody(gP.denormalized, ".*")
-	lazyCaptures := countDenormalizedCaptureBody(gP.denormalized, ".*?")
-
-	if greedyCaptures >= 8 && filter.captureCount >= 12 {
-		return true
-	}
-	if greedyCaptures >= 4 && lazyCaptures >= 4 && filter.captureCount >= 12 {
-		return true
-	}
-	return false
-}
-
-func countDenormalizedCaptureBody(expr, body string) int {
-	if expr == "" || body == "" {
-		return 0
-	}
-
-	count := 0
-	pos := 0
-	for {
-		start := strings.Index(expr[pos:], "(?P<")
-		if start < 0 {
-			return count
-		}
-		start += pos
-		nameEnd := strings.IndexByte(expr[start:], '>')
-		if nameEnd < 0 {
-			return count
-		}
-		bodyStart := start + nameEnd + 1
-		bodyEnd := bodyStart + len(body)
-		if bodyEnd < len(expr) && expr[bodyStart:bodyEnd] == body && expr[bodyEnd] == ')' {
-			count++
-		}
-		pos = bodyStart
-	}
+	}, nil
 }
 
 func LoadPatternsFromPath(path string) (map[string]string, error) {
-	if fi, err := os.Stat(path); err == nil {
-		if fi.IsDir() {
-			path += "/*"
-		}
-	} else {
+	fi, err := os.Stat(path)
+	if err != nil {
 		return nil, fmt.Errorf("invalid path : %s", path)
 	}
 
-	// only one error can be raised, when pattern is malformed
-	// pattern is hard-coded "/*" so we ignore err
-	files, _ := filepath.Glob(path)
+	var files []string
+	if fi.IsDir() {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return nil, err
+		}
+		files = make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			fullPath := filepath.Join(path, entry.Name())
+			info, err := os.Stat(fullPath)
+			if err != nil {
+				return nil, err
+			}
+			if info.IsDir() {
+				continue
+			}
+			files = append(files, fullPath)
+		}
+	} else {
+		files = []string{path}
+	}
 
 	filePatterns := map[string]string{}
 	for _, fileName := range files {
@@ -565,7 +796,8 @@ func LoadPatternsFromPath(path string) (map[string]string, error) {
 			return nil, err
 		}
 
-		scanner := bufio.NewScanner(bufio.NewReader(file))
+		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 0, 64*1024), maxPatternFileLineBytes)
 
 		for scanner.Scan() {
 			l := scanner.Text()
@@ -577,7 +809,14 @@ func LoadPatternsFromPath(path string) (map[string]string, error) {
 			}
 		}
 
-		_ = file.Close()
+		scanErr := scanner.Err()
+		closeErr := file.Close()
+		if scanErr != nil {
+			return nil, fmt.Errorf("read pattern file %s: %w", fileName, scanErr)
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
 	}
 	return filePatterns, nil
 }
@@ -587,16 +826,21 @@ func LoadPatternsFromPath(path string) (map[string]string, error) {
 func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]*GrokPattern) (map[string]*GrokPattern, map[string]string) {
 	resolved := make(map[string]*GrokPattern, len(m))
 	invalid := make(map[string]string)
+	failed := make(map[string]error)
 	visiting := make(map[string]bool, len(m))
 	stack := make([]string, 0, 8)
 	storage := make(PatternStorage, 0, len(denormalized)+1)
 	storage = append(storage, resolved)
 	storage = append(storage, denormalized...)
+	totalBytes := 0
 
-	var resolve func(string) error
-	resolve = func(name string) error {
+	var resolve func(string) (error, bool)
+	resolve = func(name string) (error, bool) {
 		if _, ok := resolved[name]; ok {
-			return nil
+			return nil, false
+		}
+		if err, ok := failed[name]; ok {
+			return err, false
 		}
 		if visiting[name] {
 			start := 0
@@ -607,12 +851,15 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 				}
 			}
 			line := strings.Join(append(append([]string{}, stack[start:]...), name), " -> ")
-			return fmt.Errorf("circular dependency: pattern %s", line)
+			return fmt.Errorf("circular dependency: pattern %s", line), true
+		}
+		if len(stack) >= maxPatternExpansionDepth {
+			return fmt.Errorf("%w: pattern %s exceeds depth %d", ErrPatternTooDeep, name, maxPatternExpansionDepth), true
 		}
 
 		value, ok := m[name]
 		if !ok {
-			return fmt.Errorf("no pattern found for %%{%s}", name)
+			return fmt.Errorf("no pattern found for %%{%s}", name), false
 		}
 
 		visiting[name] = true
@@ -622,30 +869,52 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 			delete(visiting, name)
 		}()
 
+		var contextDependent bool
 		if err := walkPatternRefs(value, func(_, _ int, ref patternRef) error {
 			if _, ok := m[ref.syntax]; ok {
-				return resolve(ref.syntax)
+				err, dep := resolve(ref.syntax)
+				if err != nil {
+					contextDependent = dep
+					return err
+				}
+				return nil
 			}
 			for _, de := range denormalized {
-				if _, ok := de[ref.syntax]; ok {
+				if gp, ok := de[ref.syntax]; ok && gp != nil {
 					return nil
 				}
 			}
 			return fmt.Errorf("no pattern found for %%{%s}", ref.syntax)
 		}); err != nil {
-			return err
+			if !contextDependent {
+				failed[name] = err
+			}
+			return err, contextDependent
 		}
 
 		gP, err := DenormalizePattern(value, storage)
 		if err != nil {
-			return err
+			failed[name] = err
+			return err, false
 		}
+		if len(gP.denormalized) > maxDenormalizedMapBytes-totalBytes {
+			err = fmt.Errorf("%w: aggregate map expansion exceeds %d bytes", ErrPatternTooLarge, maxDenormalizedMapBytes)
+			failed[name] = err
+			return err, false
+		}
+		totalBytes += len(gP.denormalized)
 		resolved[name] = gP
-		return nil
+		return nil, false
 	}
 
+	names := make([]string, 0, len(m))
 	for name := range m {
-		if err := resolve(name); err != nil {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if err, _ := resolve(name); err != nil {
 			invalid[name] = err.Error()
 		}
 	}
@@ -654,7 +923,7 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 }
 
 func CopyDefalutPatterns() map[string]string {
-	ret := map[string]string{}
+	ret := make(map[string]string, len(defalutPatterns))
 	for k, v := range defalutPatterns {
 		ret[k] = v
 	}
@@ -750,9 +1019,9 @@ var defalutDenormalizedPatterns map[string]*GrokPattern = func() map[string]*Gro
 }()
 
 func CopyDenormalizedDefalutPatterns() map[string]*GrokPattern {
-	m := map[string]*GrokPattern{}
+	m := make(map[string]*GrokPattern, len(defalutDenormalizedPatterns))
 	for k, v := range defalutDenormalizedPatterns {
-		m[k] = v
+		m[k] = cloneGrokPattern(v)
 	}
 	return m
 }
