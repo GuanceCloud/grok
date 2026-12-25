@@ -115,7 +115,7 @@ var ErrNotCompiled = errors.New("not compiled")
 var ErrMismatch = errors.New("mismatch")
 
 func (g *GrokRegexp) GetValByName(k string, val []string) (string, bool) {
-	if len(val) != len(g.subMatchNames.name) {
+	if g == nil || len(val) != len(g.subMatchNames.name) {
 		return "", false
 	}
 	if i, ok := g.nameIndex[k]; ok {
@@ -124,11 +124,25 @@ func (g *GrokRegexp) GetValByName(k string, val []string) (string, bool) {
 	return "", false
 }
 
+// MatchNames returns a defensive copy of the compiled named-capture list.
+// Callers on hot paths that want to avoid allocations can index via MatchCount
+// and MatchName.
 func (g *GrokRegexp) MatchNames() []string {
-	return g.subMatchNames.name
+	if g == nil {
+		return nil
+	}
+	if len(g.subMatchNames.name) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(g.subMatchNames.name))
+	copy(out, g.subMatchNames.name)
+	return out
 }
 
 func (g *GrokRegexp) matchCount() int {
+	if g == nil {
+		return 0
+	}
 	return len(g.subMatchNames.name)
 }
 
@@ -141,7 +155,7 @@ func (g *GrokRegexp) newAnyBufferPool() *anyBufferPool {
 }
 
 func (g *GrokRegexp) GetValAnyByName(k string, val []any) (any, bool) {
-	if len(val) != len(g.subMatchNames.name) {
+	if g == nil || len(val) != len(g.subMatchNames.name) {
 		return "", false
 	}
 	if i, ok := g.nameIndex[k]; ok {
@@ -151,7 +165,7 @@ func (g *GrokRegexp) GetValAnyByName(k string, val []any) (any, bool) {
 }
 
 func (g *GrokRegexp) GetValCastByName(k string, val []string) (any, bool) {
-	if len(val) != len(g.subMatchNames.name) {
+	if g == nil || len(val) != len(g.subMatchNames.name) {
 		return nil, false
 	}
 	i, ok := g.nameIndex[k]
@@ -176,6 +190,16 @@ func (g *GrokRegexp) RunWithMeta(content string, trimSpace bool, meta *RunMeta) 
 
 func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string, meta *RunMeta) ([]string, error) {
 	g.initRunMeta(meta)
+	if g == nil || g.re == nil {
+		return nil, ErrNotCompiled
+	}
+
+	if len(g.subMatchNames.name) == 0 {
+		if !g.re.MatchString(content) {
+			return nil, ErrMismatch
+		}
+		return ensureStringBuffer(dst, 0), nil
+	}
 
 	match, err := g.matchIndexes(content)
 	if err != nil {
@@ -192,7 +216,7 @@ func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string,
 }
 
 func (g *GrokRegexp) WithTypeInfo() bool {
-	return g.grokPattern != nil && len(g.grokPattern.varbType) > 0
+	return g != nil && g.grokPattern != nil && len(g.grokPattern.varbType) > 0
 }
 
 func (g *GrokRegexp) RunWithTypeInfo(content string, trimSpace bool) ([]any, error) {
@@ -209,6 +233,16 @@ func (g *GrokRegexp) RunWithTypeInfoWithMeta(content string, trimSpace bool, met
 
 func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, dst []any, meta *RunMeta) ([]any, error) {
 	g.initRunMeta(meta)
+	if g == nil || g.re == nil {
+		return nil, ErrNotCompiled
+	}
+
+	if len(g.subMatchNames.name) == 0 {
+		if !g.re.MatchString(content) {
+			return nil, ErrMismatch
+		}
+		return ensureAnyBuffer(dst, 0), nil
+	}
 
 	match, err := g.matchIndexes(content)
 	if err != nil {
@@ -226,6 +260,9 @@ func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, d
 }
 
 func (g *GrokRegexp) PatternHash() uint64 {
+	if g == nil {
+		return 0
+	}
 	return g.patternHash
 }
 
@@ -243,16 +280,20 @@ func (g *GrokRegexp) initRunMeta(meta *RunMeta) {
 	if meta == nil {
 		return
 	}
+	var patternHash uint64
+	if g != nil {
+		patternHash = g.patternHash
+	}
 	*meta = RunMeta{
 		Path:           RunPathRegexp,
 		FallbackReason: FallbackNone,
-		PatternHash:    g.patternHash,
+		PatternHash:    patternHash,
 		WorkUnits:      0,
 	}
 }
 
 func (g *GrokRegexp) matchIndexes(content string) ([]int, error) {
-	if g.re == nil {
+	if g == nil || g.re == nil {
 		return nil, ErrNotCompiled
 	}
 
@@ -281,11 +322,17 @@ func extractMatch(content string, match []int, idx int, trimSpace bool) string {
 }
 
 func ensureStringBuffer(dst []string, size int) []string {
-	return clearStringBuffer(dst, size)
+	if cap(dst) < size {
+		return make([]string, size)
+	}
+	return dst[:size]
 }
 
 func ensureAnyBuffer(dst []any, size int) []any {
-	return clearAnyBuffer(dst, size)
+	if cap(dst) < size {
+		return make([]any, size)
+	}
+	return dst[:size]
 }
 
 func newStringBufferPool(size int) *stringBufferPool {

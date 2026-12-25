@@ -6,6 +6,15 @@ func (g *GrokRegexp) MatchCount() int {
 	return g.matchCount()
 }
 
+// MatchName returns the named capture at slot index i without allocating.
+// It returns "" if g is nil or i is out of range.
+func (g *GrokRegexp) MatchName(i int) string {
+	if g == nil || i < 0 || i >= len(g.subMatchNames.name) {
+		return ""
+	}
+	return g.subMatchNames.name[i]
+}
+
 // RunTo matches the content and writes results into dst when capacity allows.
 // The returned slice aliases dst's backing array when reuse is possible.
 func (g *GrokRegexp) RunTo(content string, trimSpace bool, dst []string) ([]string, error) {
