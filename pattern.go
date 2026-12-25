@@ -94,6 +94,10 @@ func (c *compiledRegexpCacheStore) get(key string) (*compiledRegexpMeta, bool) {
 }
 
 func (c *compiledRegexpCacheStore) getOrCompile(key string) (*compiledRegexpMeta, error) {
+	return c.getOrCompileWith(key, compileRegexpMeta)
+}
+
+func (c *compiledRegexpCacheStore) getOrCompileWith(key string, compileFn func(string) (*compiledRegexpMeta, error)) (*compiledRegexpMeta, error) {
 	if meta, ok := c.get(key); ok {
 		return meta, nil
 	}
@@ -109,7 +113,7 @@ func (c *compiledRegexpCacheStore) getOrCompile(key string) (*compiledRegexpMeta
 	}
 	if !cacheable {
 		c.mu.Unlock()
-		return compileRegexpMeta(key)
+		return compileFn(key)
 	}
 	if c.inflight == nil {
 		c.inflight = make(map[string]*compileCall)
@@ -132,14 +136,23 @@ func (c *compiledRegexpCacheStore) getOrCompile(key string) (*compiledRegexpMeta
 	)
 	defer func() {
 		if !done {
+			r := recover()
 			c.mu.Lock()
 			delete(c.inflight, key)
+			if r != nil {
+				call.err = fmt.Errorf("compile regexp panic: %v", r)
+			} else if call.err == nil {
+				call.err = ErrNotCompiled
+			}
 			c.mu.Unlock()
 			call.wg.Done()
+			if r != nil {
+				panic(r)
+			}
 		}
 	}()
 
-	meta, err = compileRegexpMeta(key)
+	meta, err = compileFn(key)
 
 	c.mu.Lock()
 	delete(c.inflight, key)
@@ -547,6 +560,9 @@ func isNilStorage(s PatternStorageIface) bool {
 	if s == nil {
 		return true
 	}
+	if _, ok := s.(PatternStorage); ok {
+		return false
+	}
 	rv := reflect.ValueOf(s)
 	return rv.Kind() == reflect.Ptr && rv.IsNil()
 }
@@ -825,6 +841,7 @@ func LoadPatternsFromPath(path string) (map[string]string, error) {
 // will return a valid pattern:value map and an invalid pattern:error map.
 func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]*GrokPattern) (map[string]*GrokPattern, map[string]string) {
 	resolved := make(map[string]*GrokPattern, len(m))
+	resolvedDepth := make(map[string]int, len(m))
 	invalid := make(map[string]string)
 	failed := make(map[string]error)
 	visiting := make(map[string]bool, len(m))
@@ -834,13 +851,17 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 	storage = append(storage, denormalized...)
 	totalBytes := 0
 
-	var resolve func(string) (error, bool)
-	resolve = func(name string) (error, bool) {
+	// resolve returns (dagHeight, err, depKind):
+	//   depKind == -1: context-independent result (safe to memoize)
+	//   depKind == -2: truncated due to recursion stack depth (do not poison shallow nodes)
+	//   depKind >= 0:  active cycle anchored at stack[depKind]
+	var resolve func(string) (int, error, int)
+	resolve = func(name string) (int, error, int) {
 		if _, ok := resolved[name]; ok {
-			return nil, false
+			return resolvedDepth[name], nil, -1
 		}
 		if err, ok := failed[name]; ok {
-			return err, false
+			return 0, err, -1
 		}
 		if visiting[name] {
 			start := 0
@@ -851,17 +872,18 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 				}
 			}
 			line := strings.Join(append(append([]string{}, stack[start:]...), name), " -> ")
-			return fmt.Errorf("circular dependency: pattern %s", line), true
+			return 0, fmt.Errorf("circular dependency: pattern %s", line), start
 		}
 		if len(stack) >= maxPatternExpansionDepth {
-			return fmt.Errorf("%w: pattern %s exceeds depth %d", ErrPatternTooDeep, name, maxPatternExpansionDepth), true
+			return 0, fmt.Errorf("%w: pattern %s exceeds depth %d", ErrPatternTooDeep, name, maxPatternExpansionDepth), -2
 		}
 
 		value, ok := m[name]
 		if !ok {
-			return fmt.Errorf("no pattern found for %%{%s}", name), false
+			return 0, fmt.Errorf("no pattern found for %%{%s}", name), -1
 		}
 
+		myIdx := len(stack)
 		visiting[name] = true
 		stack = append(stack, name)
 		defer func() {
@@ -869,13 +891,17 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 			delete(visiting, name)
 		}()
 
-		var contextDependent bool
+		depKind := -1
+		maxChildHeight := -1
 		if err := walkPatternRefs(value, func(_, _ int, ref patternRef) error {
 			if _, ok := m[ref.syntax]; ok {
-				err, dep := resolve(ref.syntax)
+				childH, err, dk := resolve(ref.syntax)
 				if err != nil {
-					contextDependent = dep
+					depKind = dk
 					return err
+				}
+				if childH > maxChildHeight {
+					maxChildHeight = childH
 				}
 				return nil
 			}
@@ -886,25 +912,43 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 			}
 			return fmt.Errorf("no pattern found for %%{%s}", ref.syntax)
 		}); err != nil {
-			if !contextDependent {
+			if depKind == -1 {
 				failed[name] = err
+				return 0, err, -1
 			}
-			return err, contextDependent
+			if depKind >= 0 {
+				if myIdx == depKind {
+					// Cycle closed at this anchor: do not memoize anchor itself
+					// (so other cycle members still get their own root-based
+					// cycle paths), but callers outside the cycle can memoize.
+					return 0, err, -1
+				}
+				return 0, err, depKind
+			}
+			return 0, err, -2
+		}
+
+		myHeight := maxChildHeight + 1
+		if myHeight >= maxPatternExpansionDepth {
+			err := fmt.Errorf("%w: pattern %s exceeds depth %d", ErrPatternTooDeep, name, maxPatternExpansionDepth)
+			failed[name] = err
+			return 0, err, -1
 		}
 
 		gP, err := DenormalizePattern(value, storage)
 		if err != nil {
 			failed[name] = err
-			return err, false
+			return 0, err, -1
 		}
 		if len(gP.denormalized) > maxDenormalizedMapBytes-totalBytes {
 			err = fmt.Errorf("%w: aggregate map expansion exceeds %d bytes", ErrPatternTooLarge, maxDenormalizedMapBytes)
 			failed[name] = err
-			return err, false
+			return 0, err, -1
 		}
 		totalBytes += len(gP.denormalized)
 		resolved[name] = gP
-		return nil, false
+		resolvedDepth[name] = myHeight
+		return myHeight, nil, -1
 	}
 
 	names := make([]string, 0, len(m))
@@ -914,7 +958,7 @@ func DenormalizePatternsFromMap(m map[string]string, denormalized ...map[string]
 	sort.Strings(names)
 
 	for _, name := range names {
-		if err, _ := resolve(name); err != nil {
+		if _, err, _ := resolve(name); err != nil {
 			invalid[name] = err.Error()
 		}
 	}

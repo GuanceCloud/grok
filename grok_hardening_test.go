@@ -197,21 +197,58 @@ func TestPatternExpansionLimitsPreventDoS(t *testing.T) {
 		assert.True(t, errors.Is(err, ErrPatternTooLarge))
 	})
 
-	t.Run("deep dependency chain bounded without poisoning shallow patterns", func(t *testing.T) {
+	t.Run("deep dependency chain bounded identically regardless of key sort order", func(t *testing.T) {
 		const chainLen = maxPatternExpansionDepth + 20
-		m := make(map[string]string, chainLen+1)
-		// Reverse lexical names so deepest root is visited first by sorted order.
-		m[fmt.Sprintf("Z%04d", chainLen)] = "ok"
-		for i := chainLen - 1; i >= 0; i-- {
-			m[fmt.Sprintf("Z%04d", i)] = fmt.Sprintf("%%{Z%04d}", i+1)
-		}
 
+		// Reverse lexical names: deepest root Z0000 visited first.
+		rev := make(map[string]string, chainLen+1)
+		rev[fmt.Sprintf("Z%04d", chainLen)] = "ok"
+		for i := chainLen - 1; i >= 0; i-- {
+			rev[fmt.Sprintf("Z%04d", i)] = fmt.Sprintf("%%{Z%04d}", i+1)
+		}
+		revResolved, revInvalid := DenormalizePatternsFromMap(rev)
+		assert.Contains(t, revInvalid["Z0000"], ErrPatternTooDeep.Error())
+		revLeaf := fmt.Sprintf("Z%04d", chainLen)
+		assert.Contains(t, revResolved, revLeaf)
+		assert.NotContains(t, revInvalid, revLeaf)
+		assert.Len(t, revResolved, maxPatternExpansionDepth)
+		assert.Len(t, revInvalid, chainLen+1-maxPatternExpansionDepth)
+
+		// Forward lexical names: leaf A0000 visited first; DAG height must still reject A0128..A0148.
+		fwd := make(map[string]string, chainLen+1)
+		fwd["A0000"] = "ok"
+		for i := 1; i <= chainLen; i++ {
+			fwd[fmt.Sprintf("A%04d", i)] = fmt.Sprintf("%%{A%04d}", i-1)
+		}
+		fwdResolved, fwdInvalid := DenormalizePatternsFromMap(fwd)
+		assert.Contains(t, fwdInvalid[fmt.Sprintf("A%04d", chainLen)], ErrPatternTooDeep.Error())
+		assert.Contains(t, fwdInvalid[fmt.Sprintf("A%04d", maxPatternExpansionDepth)], ErrPatternTooDeep.Error())
+		assert.Contains(t, fwdResolved, "A0000")
+		assert.Contains(t, fwdResolved, fmt.Sprintf("A%04d", maxPatternExpansionDepth-1))
+		assert.Len(t, fwdResolved, maxPatternExpansionDepth)
+		assert.Len(t, fwdInvalid, chainLen+1-maxPatternExpansionDepth)
+	})
+
+	t.Run("many nodes reaching downstream cycle memoize without losing cycle diagnostics", func(t *testing.T) {
+		const fanIn = 500
+		m := map[string]string{
+			"CYC_A": "%{CYC_B}",
+			"CYC_B": "%{CYC_C}",
+			"CYC_C": "%{CYC_A}",
+		}
+		m["N0000"] = "%{CYC_A}"
+		for i := 1; i < fanIn; i++ {
+			m[fmt.Sprintf("N%04d", i)] = fmt.Sprintf("%%{N%04d}", i-1)
+		}
+		start := time.Now()
 		resolved, invalid := DenormalizePatternsFromMap(m)
-		assert.Contains(t, invalid["Z0000"], ErrPatternTooDeep.Error())
-		// Shallow patterns must remain valid even if reached first via a too-deep chain.
-		leafKey := fmt.Sprintf("Z%04d", chainLen)
-		assert.Contains(t, resolved, leafKey)
-		assert.NotContains(t, invalid, leafKey)
+		assert.Empty(t, resolved)
+		assert.Len(t, invalid, fanIn+3)
+		assert.Equal(t, "circular dependency: pattern CYC_A -> CYC_B -> CYC_C -> CYC_A", invalid["CYC_A"])
+		assert.Equal(t, "circular dependency: pattern CYC_B -> CYC_C -> CYC_A -> CYC_B", invalid["CYC_B"])
+		assert.Equal(t, "circular dependency: pattern CYC_C -> CYC_A -> CYC_B -> CYC_C", invalid["CYC_C"])
+		assert.Contains(t, invalid[fmt.Sprintf("N%04d", fanIn-1)], "circular dependency:")
+		assert.Less(t, time.Since(start), time.Second)
 	})
 
 	t.Run("long failing chain stays fast via failure memoization", func(t *testing.T) {
@@ -321,6 +358,61 @@ func TestCompiledRegexpCacheClockAndSingleflight(t *testing.T) {
 		require.NoError(t, err)
 		_, err = g.Run("mismatch", false)
 		assert.ErrorIs(t, err, ErrMismatch)
+	})
+
+	t.Run("singleflight leader panic wakes waiters with non-nil error and clears inflight", func(t *testing.T) {
+		store := compiledRegexpCacheStore{entries: make(map[string]int)}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+
+		var leaderPanicked bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					leaderPanicked = true
+				}
+			}()
+			_, _ = store.getOrCompileWith("panic_key", func(string) (*compiledRegexpMeta, error) {
+				close(entered)
+				<-release
+				panic("simulated compile panic")
+			})
+		}()
+
+		<-entered
+
+		const waiters = 4
+		waiterMetas := make([]*compiledRegexpMeta, waiters)
+		waiterErrs := make([]error, waiters)
+		var waiterWG sync.WaitGroup
+		for i := 0; i < waiters; i++ {
+			waiterWG.Add(1)
+			go func(idx int) {
+				defer waiterWG.Done()
+				waiterMetas[idx], waiterErrs[idx] = store.getOrCompileWith("panic_key", compileRegexpMeta)
+			}(i)
+		}
+
+		// Wait briefly for waiters to register on inflight call.
+		time.Sleep(15 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		waiterWG.Wait()
+
+		assert.True(t, leaderPanicked, "leader should propagate panic")
+		for i := 0; i < waiters; i++ {
+			assert.Nil(t, waiterMetas[i])
+			require.Error(t, waiterErrs[i], "waiter %d must receive error instead of (nil, nil)", i)
+			assert.Contains(t, waiterErrs[i].Error(), "simulated compile panic")
+		}
+
+		// Subsequent compilation for the same key must succeed cleanly.
+		meta, err := store.getOrCompileWith("panic_key", compileRegexpMeta)
+		require.NoError(t, err)
+		require.NotNil(t, meta)
 	})
 }
 
