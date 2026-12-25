@@ -19,6 +19,8 @@ const (
 	GTypeBool   = "bool"
 )
 
+const maxCompiledRegexpCacheEntries = 4096
+
 type GrokPattern struct {
 	pattern      string
 	denormalized string
@@ -34,14 +36,46 @@ type patternRef struct {
 
 type compiledRegexpMeta struct {
 	re            *regexp.Regexp
-	filter        *regexpFilter
 	subMatchNames SubMatchName
 	nameIndex     map[string]int
-	prefilter     *regexpPrefilter
-	multiFilter   multiPatternFilter
 }
 
-var compiledRegexpCache sync.Map
+type compiledRegexpCacheStore struct {
+	mu      sync.RWMutex
+	entries map[string]*compiledRegexpMeta
+}
+
+func (c *compiledRegexpCacheStore) get(key string) (*compiledRegexpMeta, bool) {
+	c.mu.RLock()
+	meta, ok := c.entries[key]
+	c.mu.RUnlock()
+	return meta, ok
+}
+
+func (c *compiledRegexpCacheStore) put(key string, meta *compiledRegexpMeta) *compiledRegexpMeta {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if existing, ok := c.entries[key]; ok {
+		return existing
+	}
+	if c.entries == nil || len(c.entries) >= maxCompiledRegexpCacheEntries {
+		c.entries = make(map[string]*compiledRegexpMeta)
+	}
+	c.entries[key] = meta
+	return meta
+}
+
+func (c *compiledRegexpCacheStore) len() int {
+	c.mu.RLock()
+	n := len(c.entries)
+	c.mu.RUnlock()
+	return n
+}
+
+var compiledRegexpCache = compiledRegexpCacheStore{
+	entries: make(map[string]*compiledRegexpMeta),
+}
 
 type PatternStorageIface interface {
 	GetPattern(string) (*GrokPattern, bool)
@@ -181,7 +215,7 @@ func parsePatternRef(spec string) (patternRef, bool, error) {
 }
 
 func normalizeAnonymousCaptures(raw string) string {
-	if len(raw) < 2 {
+	if len(raw) < 2 || strings.IndexByte(raw, '(') == -1 {
 		return raw
 	}
 
@@ -199,86 +233,82 @@ func normalizeAnonymousCaptures(raw string) string {
 	builder.Grow(len(raw))
 	inClass := false
 	classStart := false
-	inQuote := false
 
 	for i := 0; i < len(raw); i++ {
 		switch raw[i] {
 		case '\\':
-			builder.WriteByte(raw[i])
+			if !inClass && i+1 < len(raw) && raw[i+1] == 'Q' {
+				end := strings.Index(raw[i+2:], `\E`)
+				if end < 0 {
+					builder.WriteString(raw[i:])
+					return builder.String()
+				}
+				builder.WriteString(raw[i : i+2+end+2])
+				i += end + 3
+				continue
+			}
+			builder.WriteByte('\\')
 			if i+1 < len(raw) {
 				i++
 				builder.WriteByte(raw[i])
-				switch raw[i] {
-				case 'Q':
-					inQuote = true
-				case 'E':
-					inQuote = false
-				}
 			}
-			if inClass {
-				classStart = false
-			}
+			classStart = false
 		case '[':
-			if inQuote {
-				builder.WriteByte(raw[i])
-				continue
-			}
 			if !inClass {
 				inClass = true
 				classStart = true
-			} else {
-				classStart = false
+				builder.WriteByte('[')
+				if i+1 < len(raw) && raw[i+1] == '^' {
+					i++
+					builder.WriteByte('^')
+				}
+				continue
 			}
-			builder.WriteByte(raw[i])
+			classStart = false
+			if n := posixClassLen(raw[i:]); n > 0 {
+				builder.WriteString(raw[i : i+n])
+				i += n - 1
+				continue
+			}
+			builder.WriteByte('[')
 		case ']':
-			if inQuote {
-				builder.WriteByte(raw[i])
-				continue
-			}
-			if inClass && isPOSIXClassClose(raw, i) {
-				builder.WriteByte(raw[i])
-				continue
-			}
 			if inClass && !classStart {
 				inClass = false
 			}
 			classStart = false
-			builder.WriteByte(raw[i])
+			builder.WriteByte(']')
 		case '(':
-			if inQuote || inClass || (i+1 < len(raw) && raw[i+1] == '?') {
-				builder.WriteByte(raw[i])
-				if inClass {
-					classStart = false
-				}
+			if inClass || (i+1 < len(raw) && raw[i+1] == '?') {
+				builder.WriteByte('(')
+				classStart = false
 				continue
 			}
 			builder.WriteString("(?:")
 		default:
 			builder.WriteByte(raw[i])
-			if inClass && !(classStart && raw[i] == '^') {
-				classStart = false
-			}
+			classStart = false
 		}
 	}
 
 	return builder.String()
 }
 
-func isPOSIXClassClose(raw string, close int) bool {
-	if close < 2 || raw[close-1] != ':' {
-		return false
+func posixClassLen(s string) int {
+	if len(s) < 5 || s[0] != '[' || s[1] != ':' {
+		return 0
 	}
-	open := close - 2
-	for open >= 0 && raw[open] != '[' {
-		open--
+	i := 2
+	if s[i] == '^' {
+		i++
 	}
-	if open < 0 || open+1 >= close {
-		return false
+	start := i
+	for i < len(s) && (('a' <= s[i] && s[i] <= 'z') || ('A' <= s[i] && s[i] <= 'Z')) {
+		i++
 	}
-	if raw[open+1] == '^' {
-		return open+2 < close
+	if i == start || i+1 >= len(s) || s[i] != ':' || s[i+1] != ']' {
+		return 0
 	}
-	return raw[open+1] == ':'
+	return i + 2
 }
 
 func walkPatternRefs(input string, fn func(start, end int, ref patternRef) error) error {
@@ -391,19 +421,21 @@ func CompilePattern(input string, denomalized PatternStorageIface) (*GrokRegexp,
 	if err != nil {
 		return nil, err
 	}
-	return compileDenormalizedPattern(gP, denomalized)
+	return compileDenormalizedPattern(gP)
 }
 
 func CompilePattern2(gP *GrokPattern, denomalized PatternStorageIface) (*GrokRegexp, error) {
-	return compileDenormalizedPattern(gP, nil)
+	return compileDenormalizedPattern(gP)
 }
 
-func compileDenormalizedPattern(gP *GrokPattern, storage PatternStorageIface) (*GrokRegexp, error) {
+func compileDenormalizedPattern(gP *GrokPattern) (*GrokRegexp, error) {
+	if gP == nil {
+		return nil, ErrNotCompiled
+	}
 	meta, err := loadCompiledRegexpMeta(gP.denormalized)
 	if err != nil {
 		return nil, err
 	}
-	requiredPrefix, requiredSuffix, requiredLiterals, minMatchLength := compilePatternPrefilterIR(gP.pattern, storage)
 
 	valueKinds := make([]valueKind, len(meta.subMatchNames.name))
 	for i, name := range meta.subMatchNames.name {
@@ -420,20 +452,12 @@ func compileDenormalizedPattern(gP *GrokPattern, storage PatternStorageIface) (*
 	}
 
 	return &GrokRegexp{
-		grokPattern:      gP,
-		re:               meta.re,
-		filter:           selectRegexpFilter(gP, meta.filter),
-		subMatchNames:    meta.subMatchNames,
-		nameIndex:        meta.nameIndex,
-		valueKinds:       valueKinds,
-		fastMatcher:      buildFastMatcher(gP, storage, meta),
-		prefilter:        meta.prefilter,
-		multiFilter:      meta.multiFilter,
-		requiredPrefix:   requiredPrefix,
-		requiredSuffix:   requiredSuffix,
-		requiredLiterals: requiredLiterals,
-		minMatchLength:   minMatchLength,
-		patternHash:      hashPattern(gP.pattern),
+		grokPattern:   gP,
+		re:            meta.re,
+		subMatchNames: meta.subMatchNames,
+		nameIndex:     meta.nameIndex,
+		valueKinds:    valueKinds,
+		patternHash:   hashPattern(gP.pattern),
 	}, nil
 }
 
@@ -444,16 +468,11 @@ func hashPattern(pattern string) uint64 {
 }
 
 func loadCompiledRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
-	if meta, ok := compiledRegexpCache.Load(denormalized); ok {
-		return meta.(*compiledRegexpMeta), nil
+	if meta, ok := compiledRegexpCache.get(denormalized); ok {
+		return meta, nil
 	}
 
 	re, err := regexp.Compile(denormalized)
-	if err != nil {
-		return nil, err
-	}
-
-	multiFilter, err := compileMultiPatternFilter([]string{denormalized})
 	if err != nil {
 		return nil, err
 	}
@@ -483,64 +502,10 @@ func loadCompiledRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
 
 	meta := &compiledRegexpMeta{
 		re:            re,
-		filter:        buildRegexpFilter(denormalized),
 		subMatchNames: subMatchNames,
 		nameIndex:     nameIndex,
-		prefilter:     buildRegexpPrefilter(denormalized, re),
-		multiFilter:   multiFilter,
 	}
-	actual, _ := compiledRegexpCache.LoadOrStore(denormalized, meta)
-	return actual.(*compiledRegexpMeta), nil
-}
-
-func selectRegexpFilter(gP *GrokPattern, filter *regexpFilter) *regexpFilter {
-	if shouldSkipRegexpFilter(gP, filter) {
-		return nil
-	}
-	return filter
-}
-
-func shouldSkipRegexpFilter(gP *GrokPattern, filter *regexpFilter) bool {
-	if gP == nil || filter == nil {
-		return false
-	}
-
-	greedyCaptures := countDenormalizedCaptureBody(gP.denormalized, ".*")
-	lazyCaptures := countDenormalizedCaptureBody(gP.denormalized, ".*?")
-
-	if greedyCaptures >= 8 && filter.captureCount >= 12 {
-		return true
-	}
-	if greedyCaptures >= 4 && lazyCaptures >= 4 && filter.captureCount >= 12 {
-		return true
-	}
-	return false
-}
-
-func countDenormalizedCaptureBody(expr, body string) int {
-	if expr == "" || body == "" {
-		return 0
-	}
-
-	count := 0
-	pos := 0
-	for {
-		start := strings.Index(expr[pos:], "(?P<")
-		if start < 0 {
-			return count
-		}
-		start += pos
-		nameEnd := strings.IndexByte(expr[start:], '>')
-		if nameEnd < 0 {
-			return count
-		}
-		bodyStart := start + nameEnd + 1
-		bodyEnd := bodyStart + len(body)
-		if bodyEnd < len(expr) && expr[bodyStart:bodyEnd] == body && expr[bodyEnd] == ')' {
-			count++
-		}
-		pos = bodyStart
-	}
+	return compiledRegexpCache.put(denormalized, meta), nil
 }
 
 func LoadPatternsFromPath(path string) (map[string]string, error) {

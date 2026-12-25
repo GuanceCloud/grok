@@ -7,43 +7,58 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestMatcherSetCandidateIDsPrefixPrunesByAnchoredPrefix(t *testing.T) {
-	ms := newTestMatcherSet(t,
-		testMatcherSetPattern{ID: "foo", Pattern: `^foo.*bar$`},
-		testMatcherSetPattern{ID: "zip", Pattern: `^zip.*zap$`},
-	)
+func TestMatcherSetValidation(t *testing.T) {
+	m, err := CompilePattern(`^foo(?P<num>\d+)bar$`, PatternStorage{defalutDenormalizedPatterns})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	assert.Equal(t, []string{"foo"}, ms.CandidateIDs("fooxbar"))
-	assert.Equal(t, []string{"zip"}, ms.CandidateIDs("zipxxzap"))
-	assert.Empty(t, ms.CandidateIDs("xxfooxbar"))
+	_, err = NewMatcherSet([]MatcherSetPattern{{ID: "", Matcher: m}})
+	assert.Error(t, err)
+
+	_, err = NewMatcherSet([]MatcherSetPattern{{ID: "a", Matcher: nil}})
+	assert.Error(t, err)
+
+	_, err = NewMatcherSet([]MatcherSetPattern{
+		{ID: "dup", Matcher: m},
+		{ID: "dup", Matcher: m},
+	})
+	assert.Error(t, err)
+
+	empty, err := NewMatcherSet(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, 0, empty.MatchCount())
+	assert.Empty(t, empty.CandidateIDs("anything"))
+	_, _, err = empty.RunFirst("anything", true)
+	assert.ErrorIs(t, err, ErrMismatch)
+	_, _, err = empty.RunFirstTo("anything", true, nil)
+	assert.ErrorIs(t, err, ErrMismatch)
+
+	var nilSet *MatcherSet
+	assert.Equal(t, 0, nilSet.MatchCount())
+	assert.Nil(t, nilSet.CandidateIDs("anything"))
+	_, _, err = nilSet.RunFirst("anything", true)
+	assert.ErrorIs(t, err, ErrMismatch)
 }
 
-func TestMatcherSetCandidateIDsExactLiteralPrunes(t *testing.T) {
+func TestMatcherSetCandidateIDsReturnsAllInOrder(t *testing.T) {
 	ms := newTestMatcherSet(t,
-		testMatcherSetPattern{ID: "ab", Pattern: `^(?:foo|bar)$`},
-		testMatcherSetPattern{ID: "bc", Pattern: `^(?:bar|baz)$`},
+		testMatcherSetPattern{ID: "first", Pattern: `^foo.*bar$`},
+		testMatcherSetPattern{ID: "second", Pattern: `^zip.*zap$`},
+		testMatcherSetPattern{ID: "third", Pattern: `%{WORD:word}`},
 	)
 
-	assert.Equal(t, []string{"ab", "bc"}, ms.CandidateIDs("bar"))
-	assert.Empty(t, ms.CandidateIDs("qux"))
-	assert.Empty(t, ms.CandidateIDs("xxbarxx"))
-}
-
-func TestMatcherSetCandidateIDsRequiredAtomsPrune(t *testing.T) {
-	ms := newTestMatcherSet(t,
-		testMatcherSetPattern{ID: "baz", Pattern: `^foo.*bar.*baz$`},
-		testMatcherSetPattern{ID: "qux", Pattern: `^foo.*bar.*qux$`},
-	)
-
-	assert.Equal(t, []string{"baz"}, ms.CandidateIDs("fooxbarzzbaz"))
-	assert.Empty(t, ms.CandidateIDs("foobaz"))
-	assert.Equal(t, []string{"baz"}, ms.CandidateIDs("fooquxbarbaz"))
+	assert.Equal(t, []string{"first", "second", "third"}, ms.CandidateIDs("fooxbar"))
+	assert.Equal(t, []string{"first", "second", "third"}, ms.CandidateIDs("unmatched"))
 }
 
 func TestMatcherSetRunFirstUsesInOrderConfirmation(t *testing.T) {
 	ms := newTestMatcherSet(t,
 		testMatcherSetPattern{ID: "miss", Pattern: `^foo\d+baz$`},
 		testMatcherSetPattern{ID: "hit", Pattern: `^foo(?P<num>\d+)bar$`},
+		testMatcherSetPattern{ID: "later", Pattern: `^foo(?P<num>\d+)bar$`},
 	)
 
 	id, ret, err := ms.RunFirst("foo42bar", true)
@@ -78,75 +93,16 @@ func TestMatcherSetRunFirstToReusesBuffer(t *testing.T) {
 	}
 }
 
-func TestMatcherSetCandidateIDsHandlesOverlappingAtoms(t *testing.T) {
-	ms := newTestMatcherSet(t,
-		testMatcherSetPattern{ID: "short", Pattern: `^svc.*trace=req.*accepted$`},
-		testMatcherSetPattern{ID: "long", Pattern: `^svc.*trace=req-42.*accepted$`},
-	)
-
-	assert.Equal(t, []string{"short", "long"}, ms.CandidateIDs("svc trace=req-42 accepted"))
-	assert.Equal(t, []string{"short"}, ms.CandidateIDs("svc trace=req-43 accepted"))
-	assert.Empty(t, ms.CandidateIDs("svc trace=req-42 rejected"))
-}
-
-func TestMatcherSetPrefersLinearForSmallWeakSet(t *testing.T) {
-	ms := newTestMatcherSet(t,
-		testMatcherSetPattern{ID: "a", Pattern: `%{WORD:x} %{GREEDYDATA:y}`},
-		testMatcherSetPattern{ID: "b", Pattern: `%{INT:x} %{GREEDYDATA:y}`},
-		testMatcherSetPattern{ID: "c", Pattern: `%{DATA:x} %{LOGLEVEL:y}`},
-		testMatcherSetPattern{ID: "d", Pattern: `%{DATA:x} %{GREEDYDATA:y}`},
-		testMatcherSetPattern{ID: "e", Pattern: `%{NOTSPACE:x} %{GREEDYDATA:y}`},
-	)
-
-	if !ms.preferLinear {
-		t.Fatal("expected weak small set to prefer linear execution")
-	}
-}
-
-func TestMatcherSetUsesDispatcherForLargeAnchoredSet(t *testing.T) {
-	patterns := make([]testMatcherSetPattern, 0, 9)
-	for i := 0; i < 9; i++ {
-		patterns = append(patterns, testMatcherSetPattern{
-			ID:      fmt.Sprintf("id-%d", i),
-			Pattern: fmt.Sprintf(`^svc%02d %%{GREEDYDATA:msg}$`, i),
-		})
+func TestMatcherSetPropagatesNotCompiledError(t *testing.T) {
+	ms, err := NewMatcherSet([]MatcherSetPattern{
+		{ID: "broken", Matcher: &GrokRegexp{}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	ms := newTestMatcherSet(t, patterns...)
-	if ms.preferLinear {
-		t.Fatal("expected anchored set to keep dispatcher enabled")
-	}
-}
-
-func TestMatcherSetPrefersLinearForLargeWeakBuckets(t *testing.T) {
-	patterns := make([]testMatcherSetPattern, 0, 7)
-	for i := 0; i < 7; i++ {
-		patterns = append(patterns, testMatcherSetPattern{
-			ID:      fmt.Sprintf("weak-%d", i),
-			Pattern: `%{NOTSPACE:a} %{GREEDYDATA:b}`,
-		})
-	}
-
-	ms := newTestMatcherSet(t, patterns...)
-	if !ms.preferLinear {
-		t.Fatal("expected low-quality index set to prefer linear execution")
-	}
-}
-
-func TestMatcherSetPrefersLinearWhenBestBucketIsStillBroad(t *testing.T) {
-	patterns := []testMatcherSetPattern{
-		{ID: "word", Pattern: `^svc %{WORD:value} msg=%{GREEDYDATA:msg}$`},
-		{ID: "int", Pattern: `^svc %{INT:value} msg=%{GREEDYDATA:msg}$`},
-		{ID: "number", Pattern: `^svc %{NUMBER:value} msg=%{GREEDYDATA:msg}$`},
-		{ID: "host", Pattern: `^svc %{HOSTNAME:value} msg=%{GREEDYDATA:msg}$`},
-		{ID: "ns", Pattern: `^svc %{NOTSPACE:value} msg=%{GREEDYDATA:msg}$`},
-		{ID: "data", Pattern: `^svc %{DATA:value} msg=%{GREEDYDATA:msg}$`},
-	}
-
-	ms := newTestMatcherSet(t, patterns...)
-	if !ms.preferLinear {
-		t.Fatal("expected broad buckets on a medium set to prefer linear execution")
-	}
+	_, _, err = ms.RunFirst("hello", true)
+	assert.ErrorIs(t, err, ErrNotCompiled)
 }
 
 type testMatcherSetPattern struct {

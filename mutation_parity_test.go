@@ -3,14 +3,16 @@ package grok
 import (
 	"errors"
 	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 )
 
 type typedMutationFixture struct {
-	name       string
-	current    *GrokRegexp
-	regexpOnly *GrokRegexp
-	lines      []string
+	name    string
+	matcher *GrokRegexp
+	lines   []string
 }
 
 func TestCommonComposedPatternsMutationParity(t *testing.T) {
@@ -34,7 +36,7 @@ func TestCommonComposedPatternsMutationParity(t *testing.T) {
 		lines := append([]string{fixture.line, fixture.line + "\n"}, extraLines[fixture.name]...)
 		for idx, line := range lines {
 			t.Run(fixture.name+"/mut_"+string(rune('a'+idx)), func(t *testing.T) {
-				assertRunParity(t, fixture.current, fixture.regexpOnly, line, idx != 0)
+				assertRunParity(t, fixture.matcher, line, idx != 0)
 			})
 		}
 	}
@@ -62,7 +64,7 @@ func TestDatakitFixturesMutationParity(t *testing.T) {
 		lines := append([]string{fixture.line}, extraLines[fixture.name]...)
 		for idx, line := range lines {
 			t.Run(fixture.name+"/mut_"+string(rune('a'+idx)), func(t *testing.T) {
-				assertRunParity(t, fixture.current, fixture.regexpOnly, line, idx == 0)
+				assertRunParity(t, fixture.matcher, line, idx == 0)
 			})
 		}
 	}
@@ -73,7 +75,7 @@ func TestTypedPatternsMutationParity(t *testing.T) {
 	for _, fixture := range fixtures {
 		for idx, line := range fixture.lines {
 			t.Run(fixture.name+"/mut_"+string(rune('a'+idx)), func(t *testing.T) {
-				assertTypedRunParity(t, fixture.current, fixture.regexpOnly, line, idx == 0)
+				assertTypedRunParity(t, fixture.matcher, line, idx == 0)
 			})
 		}
 	}
@@ -110,19 +112,14 @@ func TestAccessPatternsSearchAndTypedParity(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		current, err := CompilePattern(tc.pattern, PatternStorage{defalutDenormalizedPatterns})
+		matcher, err := CompilePattern(tc.pattern, PatternStorage{defalutDenormalizedPatterns})
 		if err != nil {
-			t.Fatalf("%s compile current: %v", tc.name, err)
+			t.Fatalf("%s compile: %v", tc.name, err)
 		}
-		regexpOnly, err := CompilePattern(tc.pattern, PatternStorage{defalutDenormalizedPatterns})
-		if err != nil {
-			t.Fatalf("%s compile regexp: %v", tc.name, err)
-		}
-		regexpOnly.fastMatcher = nil
 		for idx, line := range tc.lines {
 			t.Run(tc.name+"/mut_"+string(rune('a'+idx)), func(t *testing.T) {
-				assertRunParity(t, current, regexpOnly, line, true)
-				assertTypedRunParity(t, current, regexpOnly, line, true)
+				assertRunParity(t, matcher, line, true)
+				assertTypedRunParity(t, matcher, line, true)
 			})
 		}
 	}
@@ -157,54 +154,132 @@ func loadTypedMutationFixtures(t testing.TB) []typedMutationFixture {
 
 	fixtures := make([]typedMutationFixture, 0, len(cases))
 	for _, tc := range cases {
-		current, err := CompilePattern(tc.pattern, PatternStorage{defalutDenormalizedPatterns})
+		matcher, err := CompilePattern(tc.pattern, PatternStorage{defalutDenormalizedPatterns})
 		if err != nil {
-			t.Fatalf("%s compile current: %v", tc.name, err)
+			t.Fatalf("%s compile: %v", tc.name, err)
 		}
-		regexpOnly, err := CompilePattern(tc.pattern, PatternStorage{defalutDenormalizedPatterns})
-		if err != nil {
-			t.Fatalf("%s compile regexp: %v", tc.name, err)
-		}
-		regexpOnly.fastMatcher = nil
 
 		fixtures = append(fixtures, typedMutationFixture{
-			name:       tc.name,
-			current:    current,
-			regexpOnly: regexpOnly,
-			lines:      tc.lines,
+			name:    tc.name,
+			matcher: matcher,
+			lines:   tc.lines,
 		})
 	}
 
 	return fixtures
 }
 
-func assertRunParity(t testing.TB, current *GrokRegexp, regexpOnly *GrokRegexp, line string, trimSpace bool) {
+func runRawRegexp(t testing.TB, g *GrokRegexp, line string, trimSpace bool) ([]string, error) {
 	t.Helper()
 
-	fastRet, fastErr := current.Run(line, trimSpace)
-	regexpRet, regexpErr := regexpOnly.Run(line, trimSpace)
-	assertParity(t, fastRet, fastErr, regexpRet, regexpErr)
-}
-
-func assertTypedRunParity(t testing.TB, current *GrokRegexp, regexpOnly *GrokRegexp, line string, trimSpace bool) {
-	t.Helper()
-
-	fastRet, fastErr := current.RunWithTypeInfo(line, trimSpace)
-	regexpRet, regexpErr := regexpOnly.RunWithTypeInfo(line, trimSpace)
-	assertParity(t, fastRet, fastErr, regexpRet, regexpErr)
-}
-
-func assertParity(t testing.TB, fastRet any, fastErr error, regexpRet any, regexpErr error) {
-	t.Helper()
-
-	if !sameMatchError(fastErr, regexpErr) {
-		t.Fatalf("error mismatch: fast=%v regexp=%v", fastErr, regexpErr)
+	rawRe, err := regexp.Compile(g.grokPattern.Denormalized())
+	if err != nil {
+		t.Fatalf("compile raw regexp: %v", err)
 	}
-	if fastErr != nil {
+	sub := rawRe.FindStringSubmatch(line)
+	if len(sub) == 0 {
+		return nil, ErrMismatch
+	}
+	subexpNames := rawRe.SubexpNames()
+	indexByName := make(map[string]int, len(subexpNames))
+	out := make([]string, 0, len(subexpNames))
+	for i, name := range subexpNames {
+		if name == "" {
+			continue
+		}
+		val := sub[i]
+		if trimSpace {
+			val = strings.TrimSpace(val)
+		}
+		if j, ok := indexByName[name]; ok {
+			out[j] = val
+		} else {
+			indexByName[name] = len(out)
+		}
+		out = append(out, val)
+	}
+	return out, nil
+}
+
+func runRawRegexpTyped(t testing.TB, g *GrokRegexp, line string, trimSpace bool) ([]any, error) {
+	t.Helper()
+
+	raw, err := runRawRegexp(t, g, line, trimSpace)
+	if err != nil {
+		return nil, err
+	}
+	typedVars := g.grokPattern.TypedVar()
+	names := g.MatchNames()
+	out := make([]any, len(raw))
+	for i, val := range raw {
+		switch typedVars[names[i]] {
+		case GTypeInt:
+			v, _ := strconv.ParseInt(val, 0, 64)
+			out[i] = v
+		case GTypeFloat:
+			v, _ := strconv.ParseFloat(val, 64)
+			out[i] = v
+		case GTypeBool:
+			v, _ := strconv.ParseBool(val)
+			out[i] = v
+		default:
+			out[i] = val
+		}
+	}
+	return out, nil
+}
+
+func assertRunParity(t testing.TB, matcher *GrokRegexp, line string, trimSpace bool) {
+	t.Helper()
+
+	gotRet, gotErr := matcher.Run(line, trimSpace)
+	wantRet, wantErr := runRawRegexp(t, matcher, line, trimSpace)
+	assertParity(t, gotRet, gotErr, wantRet, wantErr)
+
+	buf := make([]string, matcher.MatchCount())
+	for i := range buf {
+		buf[i] = "stale"
+	}
+	toRet, toErr := matcher.RunTo(line, trimSpace, buf[:0])
+	assertParity(t, toRet, toErr, wantRet, wantErr)
+}
+
+func assertTypedRunParity(t testing.TB, matcher *GrokRegexp, line string, trimSpace bool) {
+	t.Helper()
+
+	gotRet, gotErr := matcher.RunWithTypeInfo(line, trimSpace)
+	wantRet, wantErr := runRawRegexpTyped(t, matcher, line, trimSpace)
+	assertParity(t, gotRet, gotErr, wantRet, wantErr)
+
+	buf := make([]any, matcher.MatchCount())
+	for i := range buf {
+		buf[i] = "stale"
+	}
+	toRet, toErr := matcher.RunWithTypeInfoTo(line, trimSpace, buf[:0])
+	assertParity(t, toRet, toErr, wantRet, wantErr)
+}
+
+func assertParity(t testing.TB, gotRet any, gotErr error, wantRet any, wantErr error) {
+	t.Helper()
+
+	if !sameMatchError(gotErr, wantErr) {
+		t.Fatalf("error mismatch: got=%v want=%v", gotErr, wantErr)
+	}
+	if gotErr != nil {
 		return
 	}
-	if !reflect.DeepEqual(fastRet, regexpRet) {
-		t.Fatalf("result mismatch: fast=%#v regexp=%#v", fastRet, regexpRet)
+	if s1, ok1 := gotRet.([]string); ok1 {
+		if s2, ok2 := wantRet.([]string); ok2 && len(s1) == 0 && len(s2) == 0 {
+			return
+		}
+	}
+	if s1, ok1 := gotRet.([]any); ok1 {
+		if s2, ok2 := wantRet.([]any); ok2 && len(s1) == 0 && len(s2) == 0 {
+			return
+		}
+	}
+	if !reflect.DeepEqual(gotRet, wantRet) {
+		t.Fatalf("result mismatch: got=%#v want=%#v", gotRet, wantRet)
 	}
 }
 
