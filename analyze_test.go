@@ -81,6 +81,20 @@ func TestAnalyzePatternAnchoring(t *testing.T) {
 		{name: "plus end anchor is anchored", pattern: `(?:foo$)+`, wantStart: false, wantEnd: true},
 		{name: "counted repeat min 1 start anchor", pattern: `(?:^foo){1,3}`, wantStart: true, wantEnd: false},
 		{name: "counted repeat min 0 start anchor", pattern: `(?:^foo){0,3}`, wantStart: false, wantEnd: false},
+		{name: "counted repeat min 1 end anchor", pattern: `(?:foo$){1,3}`, wantStart: false, wantEnd: true},
+		{name: "counted repeat exact 2 end anchor", pattern: `(?:foo$){2}`, wantStart: false, wantEnd: true},
+		{name: "counted repeat min 0 end anchor", pattern: `(?:foo$){0,3}`, wantStart: false, wantEnd: false},
+		{name: "optional start-anchored prefix before start anchor", pattern: `(?:^a)?^b`, wantStart: true, wantEnd: false},
+		{name: "star start-anchored prefix before start anchor", pattern: `(?:^a)*^b`, wantStart: true, wantEnd: false},
+		{name: "captured optional start-anchored prefix before start anchor", pattern: `(?P<p>^a)?^b`, wantStart: true, wantEnd: false},
+		{name: "alt start-anchored or empty prefix before start anchor", pattern: `(?:^a|)^b`, wantStart: true, wantEnd: false},
+		{name: "alt unanchored prefix before start anchor not anchored", pattern: `(?:^a|x)^b`, wantStart: false, wantEnd: false},
+		{name: "optional end-anchored suffix after end anchor", pattern: `a$(?:b$)?`, wantStart: false, wantEnd: true},
+		{name: "star end-anchored suffix after end anchor", pattern: `a$(?:b$)*`, wantStart: false, wantEnd: true},
+		{name: "captured optional end-anchored suffix after end anchor", pattern: `a$(?P<s>b$)?`, wantStart: false, wantEnd: true},
+		{name: "alt end-anchored or empty suffix after end anchor", pattern: `a$(?:b$|)`, wantStart: false, wantEnd: true},
+		{name: "optional unanchored suffix after end anchor not anchored", pattern: `a$(?:b)?`, wantStart: false, wantEnd: false},
+		{name: "counted repeat min 1 both anchors", pattern: `(?:^foo$){1,3}`, wantStart: true, wantEnd: true},
 	}
 
 	for _, tc := range cases {

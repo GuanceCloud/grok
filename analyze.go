@@ -282,20 +282,24 @@ type nestedWildcardResult struct {
 }
 
 type astAnalyzer struct {
-	zeroWidth     map[*syntax.Regexp]bool
-	anchoredStart map[*syntax.Regexp]bool
-	anchoredEnd   map[*syntax.Regexp]bool
-	wildcards     map[*syntax.Regexp]int
-	nested        map[*syntax.Regexp]nestedWildcardResult
+	zeroWidth         map[*syntax.Regexp]bool
+	anchoredStart     map[*syntax.Regexp]bool
+	anchoredEnd       map[*syntax.Regexp]bool
+	anchoredStartOrZW map[*syntax.Regexp]bool
+	anchoredEndOrZW   map[*syntax.Regexp]bool
+	wildcards         map[*syntax.Regexp]int
+	nested            map[*syntax.Regexp]nestedWildcardResult
 }
 
 func newASTAnalyzer() *astAnalyzer {
 	return &astAnalyzer{
-		zeroWidth:     make(map[*syntax.Regexp]bool),
-		anchoredStart: make(map[*syntax.Regexp]bool),
-		anchoredEnd:   make(map[*syntax.Regexp]bool),
-		wildcards:     make(map[*syntax.Regexp]int),
-		nested:        make(map[*syntax.Regexp]nestedWildcardResult),
+		zeroWidth:         make(map[*syntax.Regexp]bool),
+		anchoredStart:     make(map[*syntax.Regexp]bool),
+		anchoredEnd:       make(map[*syntax.Regexp]bool),
+		anchoredStartOrZW: make(map[*syntax.Regexp]bool),
+		anchoredEndOrZW:   make(map[*syntax.Regexp]bool),
+		wildcards:         make(map[*syntax.Regexp]int),
+		nested:            make(map[*syntax.Regexp]nestedWildcardResult),
 	}
 }
 
@@ -372,7 +376,7 @@ func (a *astAnalyzer) isAnchoredStart(re *syntax.Regexp) bool {
 				res = true
 				break
 			}
-			if !a.isZeroWidth(sub) {
+			if !a.isAnchoredStartOrZeroWidth(sub) {
 				break
 			}
 		}
@@ -381,6 +385,54 @@ func (a *astAnalyzer) isAnchoredStart(re *syntax.Regexp) bool {
 	}
 
 	a.anchoredStart[re] = res
+	return res
+}
+
+// isAnchoredStartOrZeroWidth reports whether every match of re is either
+// zero-width or begins with OpBeginText. Such an element before a
+// start-anchored element in an OpConcat preserves overall start anchoring.
+func (a *astAnalyzer) isAnchoredStartOrZeroWidth(re *syntax.Regexp) bool {
+	if re == nil {
+		return true
+	}
+	if v, ok := a.anchoredStartOrZW[re]; ok {
+		return v
+	}
+
+	var res bool
+	if a.isZeroWidth(re) || a.isAnchoredStart(re) {
+		res = true
+	} else {
+		switch re.Op {
+		case syntax.OpCapture, syntax.OpQuest, syntax.OpStar, syntax.OpPlus:
+			res = len(re.Sub) == 1 && a.isAnchoredStartOrZeroWidth(re.Sub[0])
+		case syntax.OpAlternate:
+			if len(re.Sub) > 0 {
+				res = true
+				for _, sub := range re.Sub {
+					if !a.isAnchoredStartOrZeroWidth(sub) {
+						res = false
+						break
+					}
+				}
+			}
+		case syntax.OpConcat:
+			res = true
+			for _, sub := range re.Sub {
+				if a.isAnchoredStart(sub) {
+					break
+				}
+				if !a.isAnchoredStartOrZeroWidth(sub) {
+					res = false
+					break
+				}
+			}
+		default:
+			res = false
+		}
+	}
+
+	a.anchoredStartOrZW[re] = res
 	return res
 }
 
@@ -415,7 +467,7 @@ func (a *astAnalyzer) isAnchoredEnd(re *syntax.Regexp) bool {
 				res = true
 				break
 			}
-			if !a.isZeroWidth(sub) {
+			if !a.isAnchoredEndOrZeroWidth(sub) {
 				break
 			}
 		}
@@ -424,6 +476,56 @@ func (a *astAnalyzer) isAnchoredEnd(re *syntax.Regexp) bool {
 	}
 
 	a.anchoredEnd[re] = res
+	return res
+}
+
+// isAnchoredEndOrZeroWidth reports whether every match of re is either
+// zero-width or ends with OpEndText. Such an element after an end-anchored
+// element in an OpConcat (such as Simplify()'s right-nested expansion of
+// x{1,3}) preserves overall end anchoring.
+func (a *astAnalyzer) isAnchoredEndOrZeroWidth(re *syntax.Regexp) bool {
+	if re == nil {
+		return true
+	}
+	if v, ok := a.anchoredEndOrZW[re]; ok {
+		return v
+	}
+
+	var res bool
+	if a.isZeroWidth(re) || a.isAnchoredEnd(re) {
+		res = true
+	} else {
+		switch re.Op {
+		case syntax.OpCapture, syntax.OpQuest, syntax.OpStar, syntax.OpPlus:
+			res = len(re.Sub) == 1 && a.isAnchoredEndOrZeroWidth(re.Sub[0])
+		case syntax.OpAlternate:
+			if len(re.Sub) > 0 {
+				res = true
+				for _, sub := range re.Sub {
+					if !a.isAnchoredEndOrZeroWidth(sub) {
+						res = false
+						break
+					}
+				}
+			}
+		case syntax.OpConcat:
+			res = true
+			for i := len(re.Sub) - 1; i >= 0; i-- {
+				sub := re.Sub[i]
+				if a.isAnchoredEnd(sub) {
+					break
+				}
+				if !a.isAnchoredEndOrZeroWidth(sub) {
+					res = false
+					break
+				}
+			}
+		default:
+			res = false
+		}
+	}
+
+	a.anchoredEndOrZW[re] = res
 	return res
 }
 
