@@ -23,9 +23,10 @@ type SubMatchName struct {
 type GrokRegexp struct {
 	grokPattern   *GrokPattern
 	re            *regexp.Regexp
+	meta          *compiledRegexpMeta
 	subMatchNames SubMatchName
 	nameIndex     map[string]int
-	valueKinds    []valueKind
+	valueKinds    []ValueKind
 	patternHash   uint64
 }
 
@@ -84,14 +85,30 @@ type RunMeta struct {
 	WorkUnits      int
 }
 
-type valueKind uint8
+// ValueKind identifies the declared cast type of a named capture slot.
+type ValueKind uint8
 
 const (
-	valueKindRaw valueKind = iota
-	valueKindInt
-	valueKindFloat
-	valueKindBool
+	ValueKindRaw ValueKind = iota
+	ValueKindInt
+	ValueKindFloat
+	ValueKindBool
 )
+
+func (k ValueKind) String() string {
+	switch k {
+	case ValueKindRaw:
+		return "raw"
+	case ValueKindInt:
+		return "int"
+	case ValueKindFloat:
+		return "float"
+	case ValueKindBool:
+		return "bool"
+	default:
+		return ""
+	}
+}
 
 type stringBuffer struct {
 	Values []string
@@ -257,6 +274,43 @@ func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, d
 	}
 
 	return castDst, nil
+}
+
+func (g *GrokRegexp) runEachWithMeta(
+	content string,
+	trimSpace bool,
+	meta *RunMeta,
+	fn func(idx int, name string, raw string, kind ValueKind) bool,
+) error {
+	g.initRunMeta(meta)
+	if g == nil || g.re == nil {
+		return ErrNotCompiled
+	}
+
+	if len(g.subMatchNames.name) == 0 || fn == nil {
+		if !g.re.MatchString(content) {
+			return ErrMismatch
+		}
+		return nil
+	}
+
+	match, err := g.matchIndexes(content)
+	if err != nil {
+		return err
+	}
+
+	for i, name := range g.subMatchNames.name {
+		raw := extractMatch(content, match, g.subMatchNames.subexpIndex[i], trimSpace)
+		kind := ValueKindRaw
+		if i < len(g.valueKinds) {
+			kind = g.valueKinds[i]
+		}
+		if !fn(i, name, raw, kind) {
+			return nil
+		}
+	}
+
+	return nil
 }
 
 func (g *GrokRegexp) PatternHash() uint64 {
@@ -454,18 +508,39 @@ func isASCIISpace(b byte) bool {
 	}
 }
 
-func castValue(raw string, kind valueKind) (any, bool) {
+// ParseInt parses raw into int64 with the exact same semantics as
+// RunWithTypeInfo and GetValCastByName (strconv.ParseInt(raw, 0, 64), ignoring
+// parse errors).
+func ParseInt(raw string) int64 {
+	v, _ := strconv.ParseInt(raw, 0, 64)
+	return v
+}
+
+// ParseFloat parses raw into float64 with the exact same semantics as
+// RunWithTypeInfo and GetValCastByName (strconv.ParseFloat(raw, 64), ignoring
+// parse errors).
+func ParseFloat(raw string) float64 {
+	v, _ := strconv.ParseFloat(raw, 64)
+	return v
+}
+
+// ParseBool parses raw into bool with the exact same semantics as
+// RunWithTypeInfo and GetValCastByName (strconv.ParseBool(raw), ignoring parse
+// errors).
+func ParseBool(raw string) bool {
+	v, _ := strconv.ParseBool(raw)
+	return v
+}
+
+func castValue(raw string, kind ValueKind) (any, bool) {
 	switch kind {
-	case valueKindInt:
-		v, _ := strconv.ParseInt(raw, 0, 64)
-		return v, true
-	case valueKindFloat:
-		v, _ := strconv.ParseFloat(raw, 64)
-		return v, true
-	case valueKindBool:
-		v, _ := strconv.ParseBool(raw)
-		return v, true
-	case valueKindRaw:
+	case ValueKindInt:
+		return ParseInt(raw), true
+	case ValueKindFloat:
+		return ParseFloat(raw), true
+	case ValueKindBool:
+		return ParseBool(raw), true
+	case ValueKindRaw:
 		return raw, true
 	default:
 		return nil, false

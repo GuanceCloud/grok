@@ -15,6 +15,15 @@ func (g *GrokRegexp) MatchName(i int) string {
 	return g.subMatchNames.name[i]
 }
 
+// MatchKind returns the declared ValueKind at slot index i without allocating.
+// It returns ValueKindRaw if g is nil or i is out of range.
+func (g *GrokRegexp) MatchKind(i int) ValueKind {
+	if g == nil || i < 0 || i >= len(g.valueKinds) {
+		return ValueKindRaw
+	}
+	return g.valueKinds[i]
+}
+
 // RunTo matches the content and writes results into dst when capacity allows.
 // The returned slice aliases dst's backing array when reuse is possible.
 func (g *GrokRegexp) RunTo(content string, trimSpace bool, dst []string) ([]string, error) {
@@ -34,4 +43,28 @@ func (g *GrokRegexp) RunWithTypeInfoTo(content string, trimSpace bool, dst []any
 
 func (g *GrokRegexp) RunWithTypeInfoToWithMeta(content string, trimSpace bool, dst []any, meta *RunMeta) ([]any, error) {
 	return g.runWithTypeInfoToWithMeta(content, trimSpace, dst, meta)
+}
+
+// RunEach matches content once and invokes fn for each named capture slot in
+// order without allocating an output slice or boxing values into any.
+// Returning false from fn stops iteration early and returns nil.
+func (g *GrokRegexp) RunEach(
+	content string,
+	trimSpace bool,
+	fn func(idx int, name string, raw string, kind ValueKind) bool,
+) error {
+	return g.runEachWithMeta(content, trimSpace, nil, fn)
+}
+
+// RunEachWithMeta matches content once, populates meta when non-nil, and
+// invokes fn for each named capture slot in order without allocating an output
+// slice or boxing values into any. Returning false from fn stops iteration
+// early and returns nil.
+func (g *GrokRegexp) RunEachWithMeta(
+	content string,
+	trimSpace bool,
+	meta *RunMeta,
+	fn func(idx int, name string, raw string, kind ValueKind) bool,
+) error {
+	return g.runEachWithMeta(content, trimSpace, meta, fn)
 }
