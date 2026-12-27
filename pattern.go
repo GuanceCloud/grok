@@ -56,6 +56,10 @@ type compiledRegexpMeta struct {
 	re            *regexp.Regexp
 	subMatchNames SubMatchName
 	nameIndex     map[string]int
+
+	denormalized string
+	statsOnce    sync.Once
+	stats        PatternStats
 }
 
 type cachedRegexpSlot struct {
@@ -702,23 +706,24 @@ func compileDenormalizedPattern(gP *GrokPattern) (*GrokRegexp, error) {
 		return nil, err
 	}
 
-	valueKinds := make([]valueKind, len(meta.subMatchNames.name))
+	valueKinds := make([]ValueKind, len(meta.subMatchNames.name))
 	for i, name := range meta.subMatchNames.name {
 		switch gP.varbType[name] {
 		case GTypeInt:
-			valueKinds[i] = valueKindInt
+			valueKinds[i] = ValueKindInt
 		case GTypeFloat:
-			valueKinds[i] = valueKindFloat
+			valueKinds[i] = ValueKindFloat
 		case GTypeBool:
-			valueKinds[i] = valueKindBool
+			valueKinds[i] = ValueKindBool
 		default:
-			valueKinds[i] = valueKindRaw
+			valueKinds[i] = ValueKindRaw
 		}
 	}
 
 	return &GrokRegexp{
 		grokPattern:   gP,
 		re:            meta.re,
+		meta:          meta,
 		subMatchNames: meta.subMatchNames,
 		nameIndex:     meta.nameIndex,
 		valueKinds:    valueKinds,
@@ -769,6 +774,7 @@ func compileRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
 		re:            re,
 		subMatchNames: subMatchNames,
 		nameIndex:     nameIndex,
+		denormalized:  denormalized,
 	}, nil
 }
 

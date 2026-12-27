@@ -2253,3 +2253,446 @@ func BenchmarkSyntheticRegression(b *testing.B) {
 		})
 	}
 }
+
+func assertRunEachParity(t testing.TB, g *GrokRegexp, line string, trimSpace bool) {
+	t.Helper()
+
+	wantStr, wantStrErr := g.Run(line, trimSpace)
+	wantAny, wantAnyErr := g.RunWithTypeInfo(line, trimSpace)
+	assert.Equal(t, wantStrErr, wantAnyErr)
+
+	var (
+		gotRaw  []string
+		gotCast []any
+		meta    RunMeta
+	)
+
+	err := g.RunEachWithMeta(line, trimSpace, &meta, func(idx int, name string, raw string, kind ValueKind) bool {
+		assert.Equal(t, len(gotRaw), idx)
+		assert.Equal(t, g.MatchName(idx), name)
+		assert.Equal(t, g.MatchKind(idx), kind)
+
+		gotRaw = append(gotRaw, raw)
+		switch kind {
+		case ValueKindInt:
+			gotCast = append(gotCast, ParseInt(raw))
+		case ValueKindFloat:
+			gotCast = append(gotCast, ParseFloat(raw))
+		case ValueKindBool:
+			gotCast = append(gotCast, ParseBool(raw))
+		case ValueKindRaw:
+			gotCast = append(gotCast, raw)
+		default:
+			t.Fatalf("unexpected ValueKind: %v", kind)
+		}
+		return true
+	})
+
+	assert.Equal(t, RunPathRegexp, meta.Path)
+	assert.Equal(t, FallbackNone, meta.FallbackReason)
+	assert.Equal(t, g.PatternHash(), meta.PatternHash)
+	assert.Equal(t, 0, meta.WorkUnits)
+
+	if wantStrErr != nil {
+		assert.ErrorIs(t, err, wantStrErr)
+		assert.Empty(t, gotRaw)
+		return
+	}
+
+	assert.NoError(t, err)
+	assert.Equal(t, len(wantStr), len(gotRaw))
+	if len(wantStr) > 0 {
+		assert.Equal(t, wantStr, gotRaw)
+		assert.Equal(t, wantAny, gotCast)
+	}
+
+	// Verify RunEach without meta matches identically.
+	var gotRawNoMeta []string
+	err2 := g.RunEach(line, trimSpace, func(idx int, name string, raw string, kind ValueKind) bool {
+		gotRawNoMeta = append(gotRawNoMeta, raw)
+		return true
+	})
+	assert.NoError(t, err2)
+	assert.Equal(t, gotRaw, gotRawNoMeta)
+}
+
+func TestValueKindAndMatchKind(t *testing.T) {
+	assert.Equal(t, "raw", ValueKindRaw.String())
+	assert.Equal(t, "int", ValueKindInt.String())
+	assert.Equal(t, "float", ValueKindFloat.String())
+	assert.Equal(t, "bool", ValueKindBool.String())
+	assert.Equal(t, "", ValueKind(99).String())
+
+	var nilG *GrokRegexp
+	assert.Equal(t, ValueKindRaw, nilG.MatchKind(0))
+	assert.Equal(t, ValueKindRaw, nilG.MatchKind(-1))
+
+	var zeroG GrokRegexp
+	assert.Equal(t, ValueKindRaw, zeroG.MatchKind(0))
+
+	store := PatternStorage{CopyDenormalizedDefalutPatterns()}
+	g, err := CompilePattern(
+		`%{WORD:raw_f} %{WORD:str_f:string} %{INT:int_f:int} %{BASE10NUM:flt_f:float} %{WORD:bool_f:bool}`,
+		store,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 5, g.MatchCount())
+	assert.Equal(t, ValueKindRaw, g.MatchKind(0))
+	assert.Equal(t, ValueKindRaw, g.MatchKind(1))
+	assert.Equal(t, ValueKindInt, g.MatchKind(2))
+	assert.Equal(t, ValueKindFloat, g.MatchKind(3))
+	assert.Equal(t, ValueKindBool, g.MatchKind(4))
+	assert.Equal(t, ValueKindRaw, g.MatchKind(-1))
+	assert.Equal(t, ValueKindRaw, g.MatchKind(5))
+
+	allocs := testing.AllocsPerRun(100, func() {
+		for i := 0; i < g.MatchCount(); i++ {
+			_ = g.MatchKind(i)
+		}
+	})
+	assert.Equal(t, float64(0), allocs)
+}
+
+func TestParseHelpersParityWithCastValue(t *testing.T) {
+	intInputs := []string{"0", "42", "-17", "0x2a", "0755", "", "not_an_int", "999999999999999999999999999"}
+	for _, s := range intInputs {
+		want, ok := castValue(s, ValueKindInt)
+		assert.True(t, ok)
+		assert.Equal(t, want, ParseInt(s), "ParseInt(%q)", s)
+	}
+
+	floatInputs := []string{"0", "3.14", "-0.5", "1e10", "", "not_a_float", "1e9999"}
+	for _, s := range floatInputs {
+		want, ok := castValue(s, ValueKindFloat)
+		assert.True(t, ok)
+		assert.Equal(t, want, ParseFloat(s), "ParseFloat(%q)", s)
+	}
+
+	boolInputs := []string{"true", "false", "1", "0", "TRUE", "FALSE", "T", "F", "", "yes", "invalid"}
+	for _, s := range boolInputs {
+		want, ok := castValue(s, ValueKindBool)
+		assert.True(t, ok)
+		assert.Equal(t, want, ParseBool(s), "ParseBool(%q)", s)
+	}
+}
+
+func TestRunEachEdgeCases(t *testing.T) {
+	store := PatternStorage{CopyDenormalizedDefalutPatterns()}
+
+	t.Run("nil receiver and uncompiled receiver", func(t *testing.T) {
+		var nilG *GrokRegexp
+		called := false
+		var meta RunMeta
+		err := nilG.RunEachWithMeta("hello", true, &meta, func(int, string, string, ValueKind) bool {
+			called = true
+			return true
+		})
+		assert.ErrorIs(t, err, ErrNotCompiled)
+		assert.False(t, called)
+		assert.Equal(t, RunPathRegexp, meta.Path)
+		assert.Equal(t, FallbackNone, meta.FallbackReason)
+		assert.Equal(t, uint64(0), meta.PatternHash)
+
+		err = nilG.RunEach("hello", true, nil)
+		assert.ErrorIs(t, err, ErrNotCompiled)
+
+		emptyG := &GrokRegexp{}
+		err = emptyG.RunEach("hello", true, func(int, string, string, ValueKind) bool {
+			called = true
+			return true
+		})
+		assert.ErrorIs(t, err, ErrNotCompiled)
+		assert.False(t, called)
+	})
+
+	t.Run("zero named captures", func(t *testing.T) {
+		g, err := CompilePattern(`hello \d+`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, 0, g.MatchCount())
+
+		called := false
+		var meta RunMeta
+		err = g.RunEachWithMeta("hello 123", true, &meta, func(int, string, string, ValueKind) bool {
+			called = true
+			return true
+		})
+		assert.NoError(t, err)
+		assert.False(t, called)
+		assert.Equal(t, RunPathRegexp, meta.Path)
+		assert.Equal(t, g.PatternHash(), meta.PatternHash)
+
+		err = g.RunEach("goodbye", true, func(int, string, string, ValueKind) bool {
+			called = true
+			return true
+		})
+		assert.ErrorIs(t, err, ErrMismatch)
+		assert.False(t, called)
+	})
+
+	t.Run("nil callback", func(t *testing.T) {
+		g, err := CompilePattern(`%{WORD:k}=%{INT:v:int}`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta RunMeta
+		err = g.RunEachWithMeta("count=42", true, &meta, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, RunPathRegexp, meta.Path)
+		assert.Equal(t, g.PatternHash(), meta.PatternHash)
+
+		err = g.RunEach("no_match_here", true, nil)
+		assert.ErrorIs(t, err, ErrMismatch)
+	})
+
+	t.Run("early stop returns nil", func(t *testing.T) {
+		g, err := CompilePattern(`%{WORD:a} %{INT:b:int} %{BASE10NUM:c:float} %{WORD:d:bool}`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for stopAt := 0; stopAt < g.MatchCount(); stopAt++ {
+			var visited []int
+			err := g.RunEach("foo 10 2.5 true", true, func(idx int, name string, raw string, kind ValueKind) bool {
+				visited = append(visited, idx)
+				return idx < stopAt
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, stopAt+1, len(visited))
+			assert.Equal(t, stopAt, visited[len(visited)-1])
+		}
+	})
+
+	t.Run("trimSpace true and false including unicode whitespace", func(t *testing.T) {
+		g, err := CompilePattern(`\[(?P<a>[^\]]+)\] \[(?P<b>[^\]]+)\]`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := "[  hello \t] [\u3000world\u00a0]"
+		assertRunEachParity(t, g, line, true)
+		assertRunEachParity(t, g, line, false)
+	})
+
+	t.Run("optional unmatched captures", func(t *testing.T) {
+		g, err := CompilePattern(`%{WORD:a}(?: %{INT:b:int})?(?: %{WORD:c:bool})?`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{"only", "only 42", "only 42 true", "!!!"} {
+			assertRunEachParity(t, g, line, true)
+			assertRunEachParity(t, g, line, false)
+		}
+	})
+
+	t.Run("duplicate capture names", func(t *testing.T) {
+		g, err := CompilePattern(`(?P<x>\w+) (?P<y>\d+) (?P<x>\w+)`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, []string{"x", "y", "x"}, g.MatchNames())
+		assertRunEachParity(t, g, "first 99 second", true)
+		assertRunEachParity(t, g, "first 99 second", false)
+
+		typedDup, err := CompilePattern(`%{INT:n:int}-%{INT:n:int}`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRunEachParity(t, typedDup, "11-22", true)
+	})
+}
+
+func TestRunEachFixturesParity(t *testing.T) {
+	t.Run("common patterns", func(t *testing.T) {
+		for _, f := range loadCommonPatternFixtures(t) {
+			assertRunEachParity(t, f.matcher, f.line, true)
+			assertRunEachParity(t, f.matcher, f.line, false)
+			assertRunEachParity(t, f.matcher, "___guaranteed_mismatch___", true)
+		}
+	})
+
+	t.Run("typed mutation fixtures", func(t *testing.T) {
+		for _, f := range loadTypedMutationFixtures(t) {
+			for _, line := range f.lines {
+				assertRunEachParity(t, f.matcher, line, true)
+				assertRunEachParity(t, f.matcher, line, false)
+			}
+		}
+	})
+
+	t.Run("realistic patterns", func(t *testing.T) {
+		for _, f := range loadRealisticPatternFixtures(t) {
+			assertRunEachParity(t, f.matcher, f.line, true)
+			assertRunEachParity(t, f.matcher, f.line, false)
+		}
+	})
+
+	t.Run("official log cases", func(t *testing.T) {
+		for _, f := range loadOfficialLogFixtures(t) {
+			assertRunEachParity(t, f.matcher, f.line, true)
+			assertRunEachParity(t, f.matcher, f.line, false)
+		}
+	})
+
+	t.Run("datakit pipeline fixtures", func(t *testing.T) {
+		fixtures, _ := loadMatchedDatakitFixtures(t)
+		for _, f := range fixtures {
+			assertRunEachParity(t, f.matcher, f.line, true)
+			assertRunEachParity(t, f.matcher, f.line, false)
+		}
+	})
+}
+
+func BenchmarkRunEach(b *testing.B) {
+	g, err := CompilePattern("%{INT:A:int} %{WORD:B:bool} %{BASE10NUM:C:float}", PatternStorage{defalutDenormalizedPatterns})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	line := "1 true 1.1"
+	var (
+		sinkInt   int64
+		sinkFloat float64
+		sinkBool  bool
+		sinkStr   string
+	)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for n := 0; n < b.N; n++ {
+		err := g.RunEach(line, true, func(_ int, _ string, raw string, kind ValueKind) bool {
+			switch kind {
+			case ValueKindInt:
+				sinkInt += ParseInt(raw)
+			case ValueKindFloat:
+				sinkFloat += ParseFloat(raw)
+			case ValueKindBool:
+				sinkBool = ParseBool(raw)
+			default:
+				sinkStr = raw
+			}
+			return true
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	_, _, _, _ = sinkInt, sinkFloat, sinkBool, sinkStr
+}
+
+func BenchmarkRunWithTypeInfoToPipelineAccess(b *testing.B) {
+	pattern := `%{IPORHOST:client_ip} %{NOTSPACE:http_ident} %{NOTSPACE:http_auth} \[%{HTTPDATE:time}\] "%{DATA:http_method} %{GREEDYDATA:http_url} HTTP/%{NUMBER:http_version}" %{INT:status_code:int} %{INT:bytes:int}`
+	g, err := CompilePattern(pattern, PatternStorage{defalutDenormalizedPatterns})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	line := `10.0.0.8 - - [22/Apr/2026:10:11:12 +0800] "GET /api/orders?id=42 HTTP/1.1" 200 532`
+	buf := make([]any, 0, g.MatchCount())
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for n := 0; n < b.N; n++ {
+		ret, err := g.RunWithTypeInfoTo(line, true, buf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(ret) != 9 {
+			b.Fatal(ret)
+		}
+	}
+}
+
+func BenchmarkRunEachPipelineAccess(b *testing.B) {
+	pattern := `%{IPORHOST:client_ip} %{NOTSPACE:http_ident} %{NOTSPACE:http_auth} \[%{HTTPDATE:time}\] "%{DATA:http_method} %{GREEDYDATA:http_url} HTTP/%{NUMBER:http_version}" %{INT:status_code:int} %{INT:bytes:int}`
+	g, err := CompilePattern(pattern, PatternStorage{defalutDenormalizedPatterns})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	line := `10.0.0.8 - - [22/Apr/2026:10:11:12 +0800] "GET /api/orders?id=42 HTTP/1.1" 200 532`
+	var (
+		sinkInt int64
+		sinkLen int
+	)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for n := 0; n < b.N; n++ {
+		err := g.RunEach(line, true, func(_ int, _ string, raw string, kind ValueKind) bool {
+			if kind == ValueKindInt {
+				sinkInt += ParseInt(raw)
+			} else {
+				sinkLen += len(raw)
+			}
+			return true
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	_, _ = sinkInt, sinkLen
+}
+
+func BenchmarkRunWithTypeInfoTypedKV(b *testing.B) {
+	pattern := `^svc=%{NOTSPACE:svc} host=%{NOTSPACE:host} path=%{NOTSPACE:path} status=%{INT:status:int} bytes=%{INT:bytes:int} latency=%{BASE10NUM:latency:float} ok=%{WORD:ok:bool}$`
+	g, err := CompilePattern(pattern, PatternStorage{defalutDenormalizedPatterns})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	line := `svc=checkout host=api-01 path=/v1/orders status=200 bytes=1420 latency=12.45 ok=true`
+	buf := make([]any, 0, g.MatchCount())
+	b.Run("RunWithTypeInfo", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for n := 0; n < b.N; n++ {
+			ret, err := g.RunWithTypeInfo(line, true)
+			if err != nil || len(ret) != 7 {
+				b.Fatal(err, ret)
+			}
+		}
+	})
+	b.Run("RunWithTypeInfoTo", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for n := 0; n < b.N; n++ {
+			ret, err := g.RunWithTypeInfoTo(line, true, buf)
+			if err != nil || len(ret) != 7 {
+				b.Fatal(err, ret)
+			}
+		}
+	})
+	b.Run("RunEach", func(b *testing.B) {
+		var (
+			sinkInt   int64
+			sinkFloat float64
+			sinkBool  bool
+			sinkLen   int
+		)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for n := 0; n < b.N; n++ {
+			err := g.RunEach(line, true, func(_ int, _ string, raw string, kind ValueKind) bool {
+				switch kind {
+				case ValueKindInt:
+					sinkInt += ParseInt(raw)
+				case ValueKindFloat:
+					sinkFloat += ParseFloat(raw)
+				case ValueKindBool:
+					sinkBool = ParseBool(raw)
+				default:
+					sinkLen += len(raw)
+				}
+				return true
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		_, _, _, _ = sinkInt, sinkFloat, sinkBool, sinkLen
+	})
+}
