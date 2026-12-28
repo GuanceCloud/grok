@@ -2,7 +2,7 @@
 
 `datakit_pipeline_cases.json` is a snapshot of real collector pipeline fixtures scanned from the local Datakit source tree:
 
-- source root: `/home/vircoys/go/src/gitlab.jiagouyun.com/cloudcare-tools/datakit/internal/plugins/inputs/`
+- source root: `datakit/internal/plugins/inputs/`
 - selection rule: collectors that define both `PipelineConfig()` and `LogExamples()`
 
 Each entry contains:
