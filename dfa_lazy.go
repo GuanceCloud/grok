@@ -671,6 +671,36 @@ func (c *lazyDFACache) searchForward(nfa *byteNFA, input string, startPos int, a
 	at := startPos
 
 	for at < n {
+		for at+4 <= n {
+			_ = input[at+3]
+			next := trans[s+uint32(classes[input[at]])]
+			if int32(next) <= 0 {
+				break
+			}
+			s = next
+			next = trans[s+uint32(classes[input[at+1]])]
+			if int32(next) <= 0 {
+				at++
+				break
+			}
+			s = next
+			next = trans[s+uint32(classes[input[at+2]])]
+			if int32(next) <= 0 {
+				at += 2
+				break
+			}
+			s = next
+			next = trans[s+uint32(classes[input[at+3]])]
+			if int32(next) <= 0 {
+				at += 3
+				break
+			}
+			s = next
+			at += 4
+		}
+		if at >= n {
+			break
+		}
 		cls := int(classes[input[at]])
 		next := trans[s+uint32(cls)]
 		if int32(next) > 0 {

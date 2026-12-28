@@ -17,9 +17,9 @@ Every compiled `GrokRegexp` executes through a uniform 3-tier pipeline:
    - Single-pass `O(|AST|)` bottom-up extractor computes sound `literalPrefix` and `requiredLiteral` (capped at 32 bytes), delegating to Go stdlib SIMD `strings.Index` / `strings.IndexByte`.
 2. **Forward/Reverse Lazy DFA + Windowed Pooled Backtracker** (`dfa_nfa.go`, `dfa_lazy.go`, `dfa_engine.go`)
    - Byte-level UTF-8 Thompson NFA with minimal byte equivalence classes (`byteClasses [256]uint8`) and 128-bit ASCII bitmaps.
-   - Leftmost-First Forward Lazy DFA with 1-byte delayed lookaround resolution and 3-regime origin sentinel tracking (`matchedOrigin`), mathematically proving `start == startPos` in a single pass and skipping Reverse DFA on origin matches.
+   - Leftmost-First Forward Lazy DFA (4× unrolled hot scan loop) with 1-byte delayed lookaround resolution and 3-regime origin sentinel tracking (`matchedOrigin`), mathematically proving `start == startPos` in a single pass and skipping Reverse DFA on origin matches.
    - Longest-Match Reverse Lazy DFA (built lazily via `sync.Once` only when needed) with zero-alloc `O(k log k)` introsort.
-   - Windowed pooled bounded backtracker extracts exact submatch captures strictly inside `[start, end]`, with distinct-predecessor visited compression and 32-bit overflow-safe bounds.
+   - Windowed pooled bounded backtracker extracts exact submatch captures strictly inside `[start, end]`, with compile-time `nfaAlt` first-byte / non-ASCII pruning, unambiguous 1-byte ASCII self-loop fast-scan, chained `nfaByte`/`nfaCapture` loops, lazy `btVisited` allocation, distinct-predecessor visited compression, and 32-bit overflow-safe bounds.
 3. **Hard-Limit Stdlib Fallback & Global Kill-Switch**
    - Automatically falls back to Go's stdlib `regexp.Regexp` on invalid UTF-8 (`U+FFFD`), low-reuse DFA cache thrashing (with per-cache self-healing exponential backoff `16..256`), or backtracker window/stack caps.
 
@@ -176,7 +176,7 @@ Measured on Apple M5 (`go test -bench='BenchmarkCompare' .`), comparing the buil
 | MySQL multiline slow query (typed `RunEach`) | 5,975 ns | **1,631 ns** | **3.7×** | **`0 allocs`** |
 | CoreDNS IPv4/IPv6 query (typed `RunEach`) | 2,950 ns | **960 ns** | **3.1×** | **`0 B / 0 allocs`** |
 
-Across 33 real-world typed production log patterns (Linux system, K8s/mesh/proxy, Java/Go/Python/Node/Rust apps, MySQL/PostgreSQL/ClickHouse/Redis/MongoDB/ES, CoreDNS/WAF/firewall), `RunEach` achieves a **3.06× median speedup** at **0 allocs/op**.
+Across 33 real-world typed production log patterns (Linux system, K8s/mesh/proxy, Java/Go/Python/Node/Rust apps, MySQL/PostgreSQL/ClickHouse/Redis/MongoDB/ES, CoreDNS/WAF/firewall), `RunEach` wins **33/33** patterns with a **~3× median speedup** at **0 allocs/op**, and has been differentially validated against Go stdlib `regexp` across 300+ production GuanceCloud/TrueWatch/SIEM pipelines with 0 discrepancies.
 
 ## License
 

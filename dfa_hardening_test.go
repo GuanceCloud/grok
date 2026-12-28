@@ -820,3 +820,142 @@ func TestRunMetaRealPathsAndFallbackReasons(t *testing.T) {
 		}
 	})
 }
+
+// TestAltFirstBytePruningAndSelfLoopZeroAlloc verifies the general compile-time
+// nfaAlt first-byte pruning and 1-byte ASCII self-loop fast-scan:
+//   - Long GREEDYDATA/DATA/NOTSPACE inputs allocate 0 bytes and push 0 btStack frames
+//     (preventing the 1.1 MiB/op stack churn observed on 9 KB+ production logs);
+//   - Mixed ASCII/UTF-8/CJK inputs and lazy/greedy delimiters match Go stdlib regexp;
+//   - Adversarial quadratic backtracking patterns (a*a*c) remain linear-time bounded.
+func TestAltFirstBytePruningAndSelfLoopZeroAlloc(t *testing.T) {
+	denorm, errs := DenormalizePatternsFromMap(CopyDefalutPatterns())
+	if len(errs) > 0 {
+		t.Fatalf("DenormalizePatternsFromMap failed: %v", errs)
+	}
+	store := PatternStorage{denorm}
+
+	longASCII := `2026-04-08T13:47:14.675+0800	info	builder.go:247	` + strings.Repeat(`{"k":"v","n":12345},`, 600) + `end`
+	longCJK := `2026-04-08T13:47:14.675+0800	info	模块.go:99	前缀_` + strings.Repeat("中文日志内容abc123,", 200) + `]tail`
+
+	cases := []struct {
+		name      string
+		pattern   string
+		input     string
+		maxStack  int
+		zeroAlloc bool
+	}{
+		{
+			name:      "greedydata_12kb_zero_stack",
+			pattern:   `%{GREEDYDATA:msg}`,
+			input:     longASCII,
+			maxStack:  0,
+			zeroAlloc: true,
+		},
+		{
+			name:      "timestamp_tabs_greedydata_12kb",
+			pattern:   `%{TIMESTAMP_ISO8601:ts}\t%{NOTSPACE:level}\t%{NOTSPACE:mod}\t%{GREEDYDATA:msg}`,
+			input:     longASCII,
+			maxStack:  16,
+			zeroAlloc: true,
+		},
+		{
+			name:      "greedydata_delimiter_bracket_cjk",
+			pattern:   `%{TIMESTAMP_ISO8601:ts}\t%{NOTSPACE:level}\t%{NOTSPACE:mod}\t%{GREEDYDATA:payload}\]%{WORD:tail}`,
+			input:     longCJK,
+			maxStack:  16,
+			zeroAlloc: true,
+		},
+		{
+			name:      "lazy_data_quoted_long",
+			pattern:   `"%{DATA:agent}" %{INT:status:int} %{NOTSPACE:host}`,
+			input:     `"` + strings.Repeat("Mozilla/5.0 ", 400) + `" 200 api.example.com`,
+			maxStack:  8,
+			zeroAlloc: true,
+		},
+		{
+			name:      "notspace_colon_pair_long",
+			pattern:   `%{NOTSPACE:repo}:%{NOTSPACE:tag}`,
+			input:     strings.Repeat("registry.guance.com/ns/", 200) + "app:v1.2.3-prod",
+			maxStack:  4,
+			zeroAlloc: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := CompilePattern(tc.pattern, store)
+			if err != nil {
+				t.Fatalf("compile failed: %v", err)
+			}
+
+			// Exact parity against Go stdlib regexp.
+			want := g.re.FindStringSubmatchIndex(tc.input)
+			got, route := g.findSubmatchIndexWithRoute(tc.input)
+			if route != routeLazyDFABacktrack {
+				t.Fatalf("expected routeLazyDFABacktrack, got %s", route)
+			}
+			if !intSlicesEqual(want, got) {
+				t.Fatalf("parity mismatch: want=%v got=%v", want, got)
+			}
+
+			// Verify btStack never grows linearly with input length.
+			sc := g.engine.getScratch()
+			sc.btStack = nil
+			matched, fb, _ := g.engine.findSubmatchInto(sc, tc.input)
+			if fb != FallbackNone || !matched {
+				t.Fatalf("expected clean LazyDFA match, got matched=%v fb=%s", matched, fb)
+			}
+			if cap(sc.btStack) > tc.maxStack && tc.maxStack == 0 {
+				t.Fatalf("expected 0 btStack frames, got cap=%d", cap(sc.btStack))
+			} else if tc.maxStack > 0 && cap(sc.btStack) > tc.maxStack*4 {
+				t.Fatalf("btStack grew unexpectedly large: cap=%d (limit ~%d)", cap(sc.btStack), tc.maxStack*4)
+			}
+			g.engine.putScratch(sc)
+
+			// Verify 0 allocs/op on steady-state findSubmatchInto (bypasses sync.Pool drop under -race).
+			if tc.zeroAlloc {
+				sc := g.engine.getScratch()
+				// Warm up DFA state cache and scratch buffers once.
+				matched, fb, _ := g.engine.findSubmatchInto(sc, tc.input)
+				if fb != FallbackNone || !matched {
+					t.Fatalf("warmup failed: matched=%v fb=%s", matched, fb)
+				}
+				allocs := testing.AllocsPerRun(50, func() {
+					matched, fb, _ = g.engine.findSubmatchInto(sc, tc.input)
+					if fb != FallbackNone || !matched {
+						t.Fatalf("unexpected match failure: matched=%v fb=%s", matched, fb)
+					}
+				})
+				g.engine.putScratch(sc)
+				if allocs != 0 {
+					t.Fatalf("expected 0 allocs/op on steady-state findSubmatchInto, got %.2f", allocs)
+				}
+			}
+		})
+	}
+
+	// Adversarial quadratic backtracking check: a*a*c must stay linear-time with visited checks.
+	t.Run("adversarial_double_star_linear", func(t *testing.T) {
+		expr := `^(?P<x>a*)(?P<y>a*)c$`
+		input := strings.Repeat("a", 500) + "c"
+		g, err := CompilePattern(expr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := g.re.FindStringSubmatchIndex(input)
+		got, _ := g.findSubmatchIndexWithRoute(input)
+		if !intSlicesEqual(want, got) {
+			t.Fatalf("parity mismatch: want=%v got=%v", want, got)
+		}
+		// Mismatch path must also finish fast without quadratic blowup.
+		start := time.Now()
+		miss := strings.Repeat("a", 1500) + "d"
+		if gotMiss, _ := g.findSubmatchIndexWithRoute(miss); gotMiss != nil {
+			t.Fatalf("expected nil on mismatch, got %v", gotMiss)
+		}
+		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+			t.Fatalf("adversarial mismatch too slow: %v", elapsed)
+		}
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 type execRoute uint8
@@ -336,13 +337,15 @@ func emptyContextAt(input string, pos int) syntax.EmptyOp {
 func runBacktrack(nfa *byteNFA, sc *engineScratch, input string, start, end int, requireExactEnd bool) btStatus {
 	winLen := end - start
 	numVis := nfa.numBTVis
-	totalBits, ok := backtrackBitsFit(winLen, numVis, maxBacktrackBits)
-	if !ok {
-		return btFallback
-	}
-
 	var visited []uint64
-	if numVis > 0 {
+	ensureVisited := func() bool {
+		if visited != nil || numVis <= 0 {
+			return true
+		}
+		totalBits, ok := backtrackBitsFit(winLen, numVis, maxBacktrackBits)
+		if !ok {
+			return false
+		}
 		words := (totalBits + 63) >> 6
 		if cap(sc.btVisited) < words {
 			sc.btVisited = make([]uint64, words)
@@ -353,7 +356,9 @@ func runBacktrack(nfa *byteNFA, sc *engineScratch, input string, start, end int,
 			}
 		}
 		visited = sc.btVisited
+		return true
 	}
+
 	insts := nfa.insts
 	asciiSets := nfa.asciiSets
 	invPC := nfa.invEntryPC
@@ -365,85 +370,203 @@ func runBacktrack(nfa *byteNFA, sc *engineScratch, input string, start, end int,
 	caps[0] = start
 
 	stack := sc.btStack[:0]
-	if vid := insts[nfa.anchoredStart].visID; vid >= 0 {
-		bit := uint(vid)
-		visited[bit>>6] |= uint64(1) << (bit & 63)
-	}
-	stack = append(stack, btFrame{pc: nfa.anchoredStart, pos: start})
-
+	pc := nfa.anchoredStart
+	pos := start
+	arg := false
+	samePosSteps := 0
 	var inst *nfaInst
-	for len(stack) > 0 {
+	goto CheckAndLoop
+
+NextFrame:
+	if len(stack) == 0 {
+		sc.btStack = stack[:0]
+		return btNoMatch
+	}
+	{
 		top := len(stack) - 1
 		fr := stack[top]
 		stack = stack[:top]
-		pc := fr.pc
-		pos := fr.pos
-		arg := fr.arg
+		pc = fr.pc
+		pos = fr.pos
+		arg = fr.arg
+		samePosSteps = 0
 		inst = &insts[pc]
 		goto Skip
+	}
 
-	CheckAndLoop:
-		inst = &insts[pc]
+CheckAndLoop:
+	inst = &insts[pc]
+CheckInst:
+	if visited != nil {
 		if vid := inst.visID; vid >= 0 {
 			bit := uint((pos-start)*numVis + int(vid))
 			w := bit >> 6
 			m := uint64(1) << (bit & 63)
 			if visited[w]&m != 0 {
-				continue
+				goto NextFrame
 			}
 			visited[w] |= m
 		}
-	Skip:
-		switch inst.op {
-		case nfaFail:
-			continue
-		case nfaFallback:
-			sc.btStack = stack[:0]
-			return btFallback
-		case nfaNop:
-			pc = inst.out
-			goto CheckAndLoop
-		case nfaAlt:
-			if arg {
-				arg = false
-				pc = inst.arg
-				goto CheckAndLoop
-			}
-			if invPC != 0 && inst.arg == invPC {
-				if pos >= end {
-					continue
-				}
-				if b := input[pos]; b < 0x80 {
-					sub := &insts[inst.out]
-					if sub.asciiID != 0 {
-						bm := &asciiSets[sub.asciiID]
-						if bm[b>>6]&(uint64(1)<<(b&63)) == 0 {
-							continue
-						}
-						pos++
-						pc = sub.out
-						goto CheckAndLoop
-					}
-					pc = inst.out
-					inst = sub
-					if inst.visID < 0 {
-						goto Skip
-					}
-					goto CheckAndLoop
-				}
-			}
-			if len(stack) >= maxBacktrackStackFrames {
+	} else if numVis > 0 {
+		samePosSteps++
+		if samePosSteps > 32 {
+			if !ensureVisited() {
 				sc.btStack = stack[:0]
 				return btFallback
 			}
-			stack = append(stack, btFrame{pc: pc, pos: pos, arg: true})
-			pc = inst.out
-			goto CheckAndLoop
-		case nfaCapture:
-			if arg {
-				caps[inst.arg] = pos
-				continue
+			if vid := inst.visID; vid >= 0 {
+				bit := uint((pos-start)*numVis + int(vid))
+				visited[bit>>6] |= uint64(1) << (bit & 63)
 			}
+		}
+	}
+Skip:
+	switch inst.op {
+	case nfaFail:
+		goto NextFrame
+	case nfaFallback:
+		sc.btStack = stack[:0]
+		return btFallback
+	case nfaNop:
+		pc = inst.out
+		goto CheckAndLoop
+	case nfaAlt:
+		if arg {
+			arg = false
+			pc = inst.arg
+			goto CheckAndLoop
+		}
+		if invPC != 0 && inst.arg == invPC {
+			if pos >= end {
+				goto NextFrame
+			}
+			if b := input[pos]; b < 0x80 {
+				sub := &insts[inst.out]
+				if sub.op == nfaSparse && sub.asciiID != 0 {
+					bm := &asciiSets[sub.asciiID]
+					if bm[b>>6]&(uint64(1)<<(b&63)) == 0 {
+						goto NextFrame
+					}
+					pos++
+					samePosSteps = 0
+					pc = sub.out
+					goto CheckAndLoop
+				}
+				pc = inst.out
+				inst = sub
+				if inst.visID < 0 {
+					goto Skip
+				}
+				goto CheckAndLoop
+			} else if r, sz := utf8.DecodeRuneInString(input[pos:end]); r != utf8.RuneError || sz > 1 {
+				// Valid multi-byte UTF-8 rune inside [pos, end]: invPC can never match here,
+				// so avoid pushing dead invPC frames on CJK/UTF-8 text.
+				pc = inst.out
+				goto CheckAndLoop
+			}
+		} else if flags := inst.lo; flags != 0 || inst.hi != 0 {
+			if flags&altSelfLoop != 0 && requireExactEnd && pos < end {
+				safeBM := &asciiSets[inst.edgeOff]
+				if visited == nil || inst.visID < 0 {
+					startLoopPos := pos
+					for pos < end {
+						b := input[pos]
+						if b >= 0x80 || safeBM[b>>6]&(uint64(1)<<(b&63)) == 0 {
+							break
+						}
+						pos++
+					}
+					if pos > startLoopPos {
+						samePosSteps = 0
+					}
+				} else {
+					bit := uint((pos-start)*numVis + int(inst.visID))
+					for pos < end {
+						b := input[pos]
+						if b >= 0x80 || safeBM[b>>6]&(uint64(1)<<(b&63)) == 0 {
+							break
+						}
+						pos++
+						bit += uint(numVis)
+						w := bit >> 6
+						m := uint64(1) << (bit & 63)
+						if visited[w]&m != 0 {
+							goto NextFrame
+						}
+						visited[w] |= m
+					}
+				}
+			}
+			outCan := true
+			argCan := true
+			if pos >= end {
+				if flags&altOutNoEmpty != 0 {
+					outCan = false
+				}
+				if flags&altArgNoEmpty != 0 {
+					argCan = false
+				}
+			} else {
+				b := input[pos]
+				hiFlags := inst.hi
+				if requireExactEnd || flags&altOutNoEmpty != 0 {
+					if flags&altOutNoBytes != 0 {
+						outCan = false
+					} else if b < 0x80 {
+						if flags&altOutASCII != 0 && (inst.asciiID == 0 || asciiSets[inst.asciiID][b>>6]&(uint64(1)<<(b&63)) == 0) {
+							outCan = false
+						}
+					} else if hiFlags&altOutNoNonASCII != 0 {
+						outCan = false
+					}
+				}
+				if requireExactEnd || flags&altArgNoEmpty != 0 {
+					if flags&altArgNoBytes != 0 {
+						argCan = false
+					} else if b < 0x80 {
+						if flags&altArgASCII != 0 && (inst.edgeLen == 0 || asciiSets[inst.edgeLen][b>>6]&(uint64(1)<<(b&63)) == 0) {
+							argCan = false
+						}
+					} else if hiFlags&altArgNoNonASCII != 0 {
+						argCan = false
+					}
+				}
+			}
+			if !outCan {
+				if !argCan {
+					goto NextFrame
+				}
+				pc = inst.arg
+				goto CheckAndLoop
+			}
+			if !argCan {
+				pc = inst.out
+				goto CheckAndLoop
+			}
+		}
+		if visited == nil && numVis > 0 {
+			if !ensureVisited() {
+				sc.btStack = stack[:0]
+				return btFallback
+			}
+			if vid := inst.visID; vid >= 0 {
+				bit := uint((pos-start)*numVis + int(vid))
+				visited[bit>>6] |= uint64(1) << (bit & 63)
+			}
+		}
+		if len(stack) >= maxBacktrackStackFrames {
+			sc.btStack = stack[:0]
+			return btFallback
+		}
+		stack = append(stack, btFrame{pc: pc, pos: pos, arg: true})
+		pc = inst.out
+		goto CheckAndLoop
+	case nfaCapture:
+		if arg {
+			caps[inst.arg] = pos
+			goto NextFrame
+		}
+		for {
 			if int(inst.arg) < numCap {
 				// Only push an undo frame when an open nfaAlt exists on the stack;
 				// with len(stack) == 0, no backtrack can ever unwind past this capture.
@@ -457,54 +580,74 @@ func runBacktrack(nfa *byteNFA, sc *engineScratch, input string, start, end int,
 				caps[inst.arg] = pos
 			}
 			pc = inst.out
-			goto CheckAndLoop
-		case nfaEmpty:
-			req := syntax.EmptyOp(inst.arg)
-			if emptyContextAt(input, pos)&req != req {
-				continue
+			inst = &insts[pc]
+			if inst.op != nfaCapture || inst.visID >= 0 {
+				if visited != nil && inst.visID < 0 {
+					goto Skip
+				}
+				goto CheckInst
 			}
-			pc = inst.out
-			goto CheckAndLoop
-		case nfaByte:
+		}
+	case nfaEmpty:
+		req := syntax.EmptyOp(inst.arg)
+		if emptyContextAt(input, pos)&req != req {
+			goto NextFrame
+		}
+		pc = inst.out
+		goto CheckAndLoop
+	case nfaByte:
+		for {
 			if pos >= end {
-				continue
+				goto NextFrame
 			}
 			b := input[pos]
 			if b < inst.lo || b > inst.hi {
-				continue
+				goto NextFrame
 			}
 			pos++
+			samePosSteps = 0
+			pc = inst.out
+			inst = &insts[pc]
+			if inst.op != nfaByte {
+				if inst.visID < 0 {
+					goto Skip
+				}
+				goto CheckInst
+			}
+			if inst.visID >= 0 {
+				goto CheckInst
+			}
+		}
+	case nfaSparse:
+		if pos >= end {
+			goto NextFrame
+		}
+		b := input[pos]
+		if b < 0x80 && inst.asciiID != 0 {
+			bm := &asciiSets[inst.asciiID]
+			if bm[b>>6]&(uint64(1)<<(b&63)) == 0 {
+				goto NextFrame
+			}
+			pos++
+			samePosSteps = 0
 			pc = inst.out
 			goto CheckAndLoop
-		case nfaSparse:
-			if pos >= end {
-				continue
-			}
-			b := input[pos]
-			if b < 0x80 && inst.asciiID != 0 {
-				bm := &asciiSets[inst.asciiID]
-				if bm[b>>6]&(uint64(1)<<(b&63)) == 0 {
-					continue
-				}
-				pos++
-				pc = inst.out
-				goto CheckAndLoop
-			}
-			target, ok := nfa.matchByte(inst, b)
-			if !ok {
-				continue
-			}
-			pos++
-			pc = target
-			goto CheckAndLoop
-		case nfaMatch:
-			if requireExactEnd && pos != end {
-				continue
-			}
-			caps[1] = pos
-			sc.btStack = stack[:0]
-			return btMatch
 		}
+		target, ok := nfa.matchByte(inst, b)
+		if !ok {
+			goto NextFrame
+		}
+		pos++
+		samePosSteps = 0
+		pc = target
+		goto CheckAndLoop
+	case nfaMatch:
+		if requireExactEnd && pos != end {
+			goto NextFrame
+		}
+		caps[1] = pos
+		sc.btStack = stack[:0]
+		return btMatch
 	}
 
 	sc.btStack = stack[:0]
