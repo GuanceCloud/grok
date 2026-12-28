@@ -21,6 +21,24 @@ const (
 	nfaSparse
 )
 
+// Per-branch static pruning flags stored in nfaInst.lo for nfaAlt instructions.
+// All bits represent sound proven properties (0 = unanalyzed / no pruning).
+const (
+	altOutNoEmpty uint8 = 1 << 0 // out cannot reach nfaMatch or nfaFallback consuming 0 bytes
+	altOutNoBytes uint8 = 1 << 1 // out cannot consume any byte (nor reach nfaFallback in 0 bytes)
+	altOutASCII   uint8 = 1 << 2 // out ASCII first-byte superset is asciiSets[inst.asciiID] (0 = empty)
+	altArgNoEmpty uint8 = 1 << 3 // arg cannot reach nfaMatch or nfaFallback consuming 0 bytes
+	altArgNoBytes uint8 = 1 << 4 // arg cannot consume any byte (nor reach nfaFallback in 0 bytes)
+	altArgASCII   uint8 = 1 << 5 // arg ASCII first-byte superset is asciiSets[inst.edgeLen] (0 = empty)
+	altSelfLoop   uint8 = 1 << 6 // 1-byte ASCII self-loop back to pc; safe non-ambiguous bitmap is asciiSets[inst.edgeOff]
+)
+
+// Additional per-branch non-ASCII pruning flags stored in nfaInst.hi for nfaAlt instructions.
+const (
+	altOutNoNonASCII uint8 = 1 << 0 // out cannot start with any byte >= 0x80 (nor epsilon-reach nfaFallback)
+	altArgNoNonASCII uint8 = 1 << 1 // arg cannot start with any byte >= 0x80 (nor epsilon-reach nfaFallback)
+)
+
 type byteRangeEdge struct {
 	lo  uint8
 	hi  uint8
@@ -29,13 +47,13 @@ type byteRangeEdge struct {
 
 type nfaInst struct {
 	op      nfaOp
-	lo      uint8
-	hi      uint8
+	lo      uint8  // lower byte for nfaByte; alt* pruning flags for nfaAlt
+	hi      uint8  // upper byte for nfaByte
 	out     uint32 // target for nfaByte/nfaAlt/nfaCapture/nfaEmpty/nfaNop, or ASCII target for nfaSparse when asciiID != 0
 	arg     uint32
 	edgeOff uint32 // into byteNFA.edges for nfaSparse
-	edgeLen uint16
-	asciiID uint16 // 1-based index into byteNFA.asciiSets for fast O(1) ASCII bitmap check on nfaSparse
+	edgeLen uint16 // edge count for nfaSparse; arg ASCII first-set ID for nfaAlt when altArgASCII is set
+	asciiID uint16 // 1-based index into byteNFA.asciiSets for nfaSparse, or out ASCII first-set ID for nfaAlt when altOutASCII is set
 	visID   int32  // backtracker visited ID (>= 0 iff distinct in-degree >= 2; -1 otherwise)
 }
 
@@ -228,14 +246,17 @@ func compileByteNFAFromParsed(re *syntax.Regexp, prog *syntax.Prog, numCap int) 
 	// Short-circuit pure nfaNop chains so execution and closures skip them.
 	b.collapseNops()
 
-	// Build 128-bit ASCII fast-path bitmaps for nfaSparse instructions.
-	b.nfa.buildASCIISets()
+	// Build 128-bit ASCII fast-path bitmaps for nfaSparse instructions
+	// and sound per-nfaAlt first-byte / empty pruning metadata for runBacktrack.
+	asciiDedup := b.nfa.buildASCIISets()
 
 	// Partition [0..255] into minimal byte equivalence classes.
 	b.nfa.computeByteClasses()
 
-	// Compute backtracker visited IDs for nodes with distinct in-degree >= 2.
-	b.nfa.computeBTVisIDs()
+	// Compute backtracker visited IDs and per-nfaAlt first-byte pruning metadata.
+	reachable := b.nfa.anchoredReachable()
+	b.nfa.computeBTVisIDs(reachable)
+	b.nfa.buildAltFirstSets(reachable, asciiDedup)
 
 	return b.nfa
 }
@@ -644,7 +665,7 @@ func (b *nfaBuilder) collapseNops() {
 	}
 }
 
-func (n *byteNFA) buildASCIISets() {
+func (n *byteNFA) buildASCIISets() map[[2]uint64]uint16 {
 	n.asciiSets = [][2]uint64{{}} // index 0 unused
 	dedup := make(map[[2]uint64]uint16, 16)
 
@@ -691,6 +712,230 @@ func (n *byteNFA) buildASCIISets() {
 		}
 		inst.asciiID = id
 		inst.out = target
+	}
+	return dedup
+}
+
+// buildAltFirstSets computes sound per-branch emptiness and ASCII first-byte supersets
+// for reachable nfaAlt instructions so runBacktrack skips provably dead branches without
+// pushing frames onto btStack (eliminating O(len(input)) stack growth on GREEDYDATA/NOTSPACE/DATA).
+func (n *byteNFA) buildAltFirstSets(reachable []bool, dedup map[[2]uint64]uint16) {
+	numInsts := len(n.insts)
+	seenEpoch := make([]uint32, numInsts)
+	var epoch uint32
+	work := make([]uint32, 0, 32)
+	budget := numInsts * 16
+	if budget > 32768 {
+		budget = 32768
+	}
+
+	internBM := func(bm [2]uint64) (uint16, bool) {
+		if id, ok := dedup[bm]; ok {
+			return id, true
+		}
+		if len(n.asciiSets) >= 65535 {
+			return 0, false
+		}
+		id := uint16(len(n.asciiSets))
+		n.asciiSets = append(n.asciiSets, bm)
+		dedup[bm] = id
+		return id, true
+	}
+
+	analyzeBranch := func(root uint32) (mayEmpty, mayConsume, mayNonASCII, mayFallback, aborted bool, bm [2]uint64) {
+		epoch++
+		work = append(work[:0], root)
+		for len(work) > 0 {
+			if budget <= 0 {
+				return true, true, true, true, true, bm
+			}
+			budget--
+			p := work[len(work)-1]
+			work = work[:len(work)-1]
+			if seenEpoch[p] == epoch {
+				continue
+			}
+			seenEpoch[p] = epoch
+			u := &n.insts[p]
+			switch u.op {
+			case nfaFail:
+				continue
+			case nfaFallback:
+				return true, true, true, true, false, bm
+			case nfaMatch:
+				mayEmpty = true
+			case nfaNop, nfaCapture, nfaEmpty:
+				if seenEpoch[u.out] != epoch {
+					work = append(work, u.out)
+				}
+			case nfaAlt:
+				if seenEpoch[u.out] != epoch {
+					work = append(work, u.out)
+				}
+				if seenEpoch[u.arg] != epoch {
+					work = append(work, u.arg)
+				}
+			case nfaByte:
+				mayConsume = true
+				if u.hi >= 0x80 {
+					mayNonASCII = true
+				}
+				if u.lo < 0x80 {
+					hi := u.hi
+					if hi > 0x7F {
+						hi = 0x7F
+					}
+					for b := int(u.lo); b <= int(hi); b++ {
+						bm[b>>6] |= uint64(1) << uint(b&63)
+					}
+				}
+			case nfaSparse:
+				mayConsume = true
+				edges := n.edges[u.edgeOff : u.edgeOff+uint32(u.edgeLen)]
+				if len(edges) > 0 && edges[len(edges)-1].hi >= 0x80 {
+					mayNonASCII = true
+				}
+				if u.asciiID != 0 {
+					s := n.asciiSets[u.asciiID]
+					bm[0] |= s[0]
+					bm[1] |= s[1]
+				} else {
+					for _, e := range edges {
+						if e.lo >= 0x80 {
+							break
+						}
+						hi := e.hi
+						if hi > 0x7F {
+							hi = 0x7F
+						}
+						for b := int(e.lo); b <= int(hi); b++ {
+							bm[b>>6] |= uint64(1) << uint(b&63)
+						}
+					}
+				}
+			}
+		}
+		return mayEmpty, mayConsume, mayNonASCII, false, false, bm
+	}
+
+	const allASCII = ^uint64(0)
+
+	// directASCIISelfLoop reports whether branchPC consumes a single ASCII byte (with no
+	// capture, empty assertion, or fallback on ASCII) and jumps directly back to selfPC.
+	directASCIISelfLoop := func(branchPC, selfPC uint32) ([2]uint64, bool) {
+		var bm [2]uint64
+		u := &n.insts[branchPC]
+		if n.invEntryPC != 0 && u.op == nfaAlt && u.arg == n.invEntryPC {
+			u = &n.insts[u.out]
+		}
+		switch u.op {
+		case nfaByte:
+			if u.out != selfPC || u.lo >= 0x80 {
+				return bm, false
+			}
+			hi := u.hi
+			if hi > 0x7F {
+				hi = 0x7F
+			}
+			for b := int(u.lo); b <= int(hi); b++ {
+				bm[b>>6] |= uint64(1) << uint(b&63)
+			}
+			return bm, true
+		case nfaSparse:
+			if u.out != selfPC || u.asciiID == 0 {
+				return bm, false
+			}
+			return n.asciiSets[u.asciiID], true
+		default:
+			return bm, false
+		}
+	}
+
+	for i := range n.insts {
+		if !reachable[i] || n.insts[i].op != nfaAlt {
+			continue
+		}
+		if n.invEntryPC != 0 && n.insts[i].arg == n.invEntryPC {
+			continue
+		}
+		var flags, hiFlags uint8
+		var outID, argID uint16
+		var loopSafeID uint32
+
+		outEmpty, outBytes, outNonASCII, outFB, outAborted, outBM := analyzeBranch(n.insts[i].out)
+		if outAborted {
+			return
+		}
+		if !outFB {
+			if !outEmpty {
+				flags |= altOutNoEmpty
+			}
+			if !outNonASCII {
+				hiFlags |= altOutNoNonASCII
+			}
+			if !outBytes {
+				flags |= altOutNoBytes
+			} else if outBM[0] == 0 && outBM[1] == 0 {
+				flags |= altOutASCII
+			} else if outBM[0] != allASCII || outBM[1] != allASCII {
+				if id, ok := internBM(outBM); ok {
+					flags |= altOutASCII
+					outID = id
+				}
+			}
+		}
+
+		argEmpty, argBytes, argNonASCII, argFB, argAborted, argBM := analyzeBranch(n.insts[i].arg)
+		if argAborted {
+			return
+		}
+		if !argFB {
+			if !argEmpty {
+				flags |= altArgNoEmpty
+			}
+			if !argNonASCII {
+				hiFlags |= altArgNoNonASCII
+			}
+			if !argBytes {
+				flags |= altArgNoBytes
+			} else if argBM[0] == 0 && argBM[1] == 0 {
+				flags |= altArgASCII
+			} else if argBM[0] != allASCII || argBM[1] != allASCII {
+				if id, ok := internBM(argBM); ok {
+					flags |= altArgASCII
+					argID = id
+				}
+			}
+		}
+
+		// Detect unambiguous 1-byte ASCII self-loops (both greedy out->self and lazy arg->self).
+		// Any ASCII byte in safeBM advances directly to (self, pos+1) while proving the
+		// opposite branch cannot succeed at pos (under requireExactEnd && pos < end).
+		var safeBM [2]uint64
+		if !argFB {
+			if loopBM, ok := directASCIISelfLoop(n.insts[i].out, uint32(i)); ok {
+				safeBM[0] = loopBM[0] &^ argBM[0]
+				safeBM[1] = loopBM[1] &^ argBM[1]
+			}
+		}
+		if safeBM[0] == 0 && safeBM[1] == 0 && !outFB {
+			if loopBM, ok := directASCIISelfLoop(n.insts[i].arg, uint32(i)); ok {
+				safeBM[0] = loopBM[0] &^ outBM[0]
+				safeBM[1] = loopBM[1] &^ outBM[1]
+			}
+		}
+		if safeBM[0] != 0 || safeBM[1] != 0 {
+			if id, ok := internBM(safeBM); ok {
+				flags |= altSelfLoop
+				loopSafeID = uint32(id)
+			}
+		}
+
+		n.insts[i].lo = flags
+		n.insts[i].hi = hiFlags
+		n.insts[i].asciiID = outID
+		n.insts[i].edgeLen = argID
+		n.insts[i].edgeOff = loopSafeID
 	}
 }
 
@@ -797,8 +1042,7 @@ func (n *byteNFA) anchoredReachable() []bool {
 	return reachable
 }
 
-func (n *byteNFA) computeBTVisIDs() {
-	reachable := n.anchoredReachable()
+func (n *byteNFA) computeBTVisIDs(reachable []bool) {
 	inDeg := make([]uint32, len(n.insts))
 	seenEpoch := make([]uint32, len(n.insts))
 	inDeg[n.anchoredStart]++
