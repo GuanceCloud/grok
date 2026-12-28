@@ -2,7 +2,12 @@
 
 This library is a fork of [github.com/vjeantet/grok](https://github.com/vjeantet/grok) that parses grok patterns in Go.
 
-All compiled patterns execute purely via Go's standard library `regexp` engine (RE2), providing linear-time matching with full standard-library compatibility.
+Compiled patterns execute via a pure-Go 1.18 **3-tier Lazy DFA engine** built directly on Go's `regexp/syntax` (`syntax.Perl`):
+1. **SIMD Literal Prefilter**: Sound `literalPrefix` / `requiredLiteral` extraction backed by stdlib `strings.Index`.
+2. **Forward/Reverse Lazy DFA + Windowed Pooled Backtracker**: UTF-8 byte-level Thompson NFA, byte equivalence class compression, 3-regime origin tracking (skipping Reverse DFA on origin matches), bounded `512 KiB` per-goroutine cache with self-healing thrash backoff, and windowed bounded capture extraction.
+3. **Stdlib Fallback & Kill-Switch**: Automatic fallback to Go stdlib `regexp.Regexp` on invalid UTF-8 (`U+FFFD`), DFA thrash, or backtracker caps, with a process-wide kill-switch via `grok.SetDFAEngineEnabled(false)` or `GUANCE_GROK_DISABLE_DFA=1`.
+
+All execution maintains 100% syntax and semantic compatibility with Go's standard library `regexp` with zero `unsafe`, zero assembly, and zero external dependencies.
 
 ## Usage
 
@@ -49,15 +54,30 @@ func main() {
 }
 ```
 
-### Reusable Entry Points
+### Reusable & Zero-Boxing Entry Points
 
-For callers such as `pipeline-go` that want to reuse result buffers, use
-`RunTo` or `RunWithTypeInfoTo`:
+For callers such as `pipeline-go` that want to avoid allocations or boxing:
 
 ```go
+// Zero-allocation / zero-boxing streaming callback:
+err := g.RunEach(line, true, func(idx int, name, raw string, kind grok.ValueKind) bool {
+  switch kind {
+  case grok.ValueKindInt:
+    _ = grok.ParseInt(raw)
+  case grok.ValueKindFloat:
+    _ = grok.ParseFloat(raw)
+  case grok.ValueKindBool:
+    _ = grok.ParseBool(raw)
+  }
+  return true
+})
+
+// Reusable slice buffers:
 buf := make([]any, 0, g.MatchCount())
 ret, err := g.RunWithTypeInfoTo(line, true, buf)
 ```
+
+For observability and compile-time complexity checks, use `RunEachWithMeta` / `RunToWithMeta` (inspecting `RunMeta.Path` and `RunMeta.FallbackReason`) and `g.Stats()` / `grok.AnalyzePattern(...)`.
 
 For multi-pattern pipelines, compile a `MatcherSet` and reuse one buffer sized
 from the largest matcher:

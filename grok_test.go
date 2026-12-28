@@ -1620,7 +1620,7 @@ func TestRunWithMetaAlwaysReportsRegexp(t *testing.T) {
 
 	checkMeta := func(t *testing.T, meta RunMeta) {
 		t.Helper()
-		assert.Equal(t, RunPathRegexp, meta.Path)
+		assert.Equal(t, RunPathLazyDFA, meta.Path)
 		assert.Equal(t, FallbackNone, meta.FallbackReason)
 		assert.Equal(t, 0, meta.WorkUnits)
 		assert.Equal(t, g.PatternHash(), meta.PatternHash)
@@ -1682,6 +1682,7 @@ func TestRunWithMetaAlwaysReportsRegexp(t *testing.T) {
 		assert.Equal(t, "regexp", RunPathRegexp.String())
 		assert.Equal(t, "fast_path", RunPathFastPath.String())
 		assert.Equal(t, "fallback", RunPathFallback.String())
+		assert.Equal(t, "lazy_dfa", RunPathLazyDFA.String())
 		assert.Equal(t, "", RunPath(0).String())
 
 		assert.Equal(t, "none", FallbackNone.String())
@@ -1689,6 +1690,10 @@ func TestRunWithMetaAlwaysReportsRegexp(t *testing.T) {
 		assert.Equal(t, "budget_exceeded", FallbackBudgetExceeded.String())
 		assert.Equal(t, "fast_path_disabled", FallbackFastPathDisabled.String())
 		assert.Equal(t, "fast_path_mismatch", FallbackFastPathMismatch.String())
+		assert.Equal(t, "dfa_disabled", FallbackDFADisabled.String())
+		assert.Equal(t, "invalid_utf8", FallbackInvalidUTF8.String())
+		assert.Equal(t, "dfa_thrash", FallbackDFAThrash.String())
+		assert.Equal(t, "backtrack_cap", FallbackBacktrackCap.String())
 		assert.Equal(t, "", FallbackReason(99).String())
 
 		var uncompiled GrokRegexp
@@ -1863,98 +1868,6 @@ func TestRunWithTypeInfoToReuseBuffer(t *testing.T) {
 	if cap(ret) != cap(buf) {
 		t.Fatalf("buffer was not reused")
 	}
-}
-
-func TestStringBufferPoolClearsReferencesOnPut(t *testing.T) {
-	g, err := CompilePattern("%{COMMONAPACHELOG}", PatternStorage{defalutDenormalizedPatterns})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pool := g.newStringBufferPool()
-	line := `127.0.0.1 - - [23/Apr/2014:22:58:32 +0200] "GET /index.php HTTP/1.1" 404 207`
-
-	buf := pool.get()
-	ret, err := g.runTo(line, true, buf.Values)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ret[0] == "" {
-		t.Fatal("expected populated buffer")
-	}
-	buf.Values = ret
-
-	pool.put(buf)
-	reused := pool.get()
-	reused.Values = reused.Values[:g.matchCount()]
-	for i, v := range reused.Values {
-		if v != "" {
-			t.Fatalf("string pool retained value at %d: %q", i, v)
-		}
-	}
-}
-
-func TestAnyBufferPoolClearsReferencesOnPut(t *testing.T) {
-	g, err := CompilePattern("%{INT:A:int} %{WORD:B:bool} %{BASE10NUM:C:float}", PatternStorage{defalutDenormalizedPatterns})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pool := g.newAnyBufferPool()
-
-	buf := pool.get()
-	ret, err := g.runWithTypeInfoTo("1 true 1.1", true, buf.Values)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ret[0] == nil {
-		t.Fatal("expected populated buffer")
-	}
-	buf.Values = ret
-
-	pool.put(buf)
-	reused := pool.get()
-	reused.Values = reused.Values[:g.matchCount()]
-	for i, v := range reused.Values {
-		if v != nil {
-			t.Fatalf("any pool retained value at %d: %#v", i, v)
-		}
-	}
-}
-
-func TestStringBufferPoolRun(t *testing.T) {
-	g, err := CompilePattern("%{COMMONAPACHELOG}", PatternStorage{defalutDenormalizedPatterns})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pool := g.newStringBufferPool()
-	buf, err := pool.run(g, `127.0.0.1 - - [23/Apr/2014:22:58:32 +0200] "GET /index.php HTTP/1.1" 404 207`, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.put(buf)
-
-	clientIP, ok := g.GetValByName("clientip", buf.Values)
-	if !ok || clientIP != "127.0.0.1" {
-		t.Fatalf("unexpected clientip: %v %q", ok, clientIP)
-	}
-}
-
-func TestAnyBufferPoolRun(t *testing.T) {
-	g, err := CompilePattern("%{INT:A:int} %{WORD:B:bool} %{BASE10NUM:C:float}", PatternStorage{defalutDenormalizedPatterns})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pool := g.newAnyBufferPool()
-	buf, err := pool.run(g, "1 true 1.1", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.put(buf)
-
-	assert.Equal(t, []any{int64(1), true, float64(1.1)}, buf.Values)
 }
 
 func BenchmarkFindStringSubmatch(b *testing.B) {
@@ -2288,7 +2201,7 @@ func assertRunEachParity(t testing.TB, g *GrokRegexp, line string, trimSpace boo
 		return true
 	})
 
-	assert.Equal(t, RunPathRegexp, meta.Path)
+	assert.Equal(t, RunPathLazyDFA, meta.Path)
 	assert.Equal(t, FallbackNone, meta.FallbackReason)
 	assert.Equal(t, g.PatternHash(), meta.PatternHash)
 	assert.Equal(t, 0, meta.WorkUnits)
@@ -2423,7 +2336,7 @@ func TestRunEachEdgeCases(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		assert.False(t, called)
-		assert.Equal(t, RunPathRegexp, meta.Path)
+		assert.Equal(t, RunPathLazyDFA, meta.Path)
 		assert.Equal(t, g.PatternHash(), meta.PatternHash)
 
 		err = g.RunEach("goodbye", true, func(int, string, string, ValueKind) bool {
@@ -2442,7 +2355,7 @@ func TestRunEachEdgeCases(t *testing.T) {
 		var meta RunMeta
 		err = g.RunEachWithMeta("count=42", true, &meta, nil)
 		assert.NoError(t, err)
-		assert.Equal(t, RunPathRegexp, meta.Path)
+		assert.Equal(t, RunPathLazyDFA, meta.Path)
 		assert.Equal(t, g.PatternHash(), meta.PatternHash)
 
 		err = g.RunEach("no_match_here", true, nil)

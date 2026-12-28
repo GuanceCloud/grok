@@ -385,9 +385,9 @@ func TestBug6ThrashingSelfHealingBackoff(t *testing.T) {
 		sc := &engineScratch{caps: make([]int, eng.numCap)}
 
 		// Call 1 probes & thrashes -> sets backoff=16, skip=16.
-		_, fallback, route := eng.findSubmatchInto(sc, input)
-		if !fallback || route != routeStdlibFallback {
-			t.Fatalf("call 1 expected thrash fallback, got fallback=%v route=%s", fallback, route)
+		_, fb, route := eng.findSubmatchInto(sc, input)
+		if fb != FallbackDFAThrash || route != routeStdlibFallback {
+			t.Fatalf("call 1 expected thrash fallback, got fb=%s route=%s", fb, route)
 		}
 		if sc.fwdCache.thrashBackoff != thrashBackoffInit || sc.fwdCache.thrashSkip != thrashBackoffInit {
 			t.Fatalf("expected backoff=%d skip=%d, got backoff=%d skip=%d",
@@ -395,18 +395,18 @@ func TestBug6ThrashingSelfHealingBackoff(t *testing.T) {
 		}
 		// Next thrashBackoffInit calls skip immediately in O(1) without touching NFA.
 		for i := 0; i < thrashBackoffInit; i++ {
-			_, fallback, route = eng.findSubmatchInto(sc, input)
-			if !fallback || route != routeStdlibFallback {
-				t.Fatalf("skip iter %d expected fallback, got fallback=%v route=%s", i, fallback, route)
+			_, fb, route = eng.findSubmatchInto(sc, input)
+			if fb != FallbackDFAThrash || route != routeStdlibFallback {
+				t.Fatalf("skip iter %d expected fallback, got fb=%s route=%s", i, fb, route)
 			}
 		}
 		if sc.fwdCache.thrashSkip != 0 {
 			t.Fatalf("expected thrashSkip==0 after %d skips, got %d", thrashBackoffInit, sc.fwdCache.thrashSkip)
 		}
 		// Next probe doubles backoff to 32.
-		_, fallback, _ = eng.findSubmatchInto(sc, input)
-		if !fallback || sc.fwdCache.thrashBackoff != thrashBackoffInit*2 {
-			t.Fatalf("expected doubled backoff=%d, got %d", thrashBackoffInit*2, sc.fwdCache.thrashBackoff)
+		_, fb, _ = eng.findSubmatchInto(sc, input)
+		if fb != FallbackDFAThrash || sc.fwdCache.thrashBackoff != thrashBackoffInit*2 {
+			t.Fatalf("expected doubled backoff=%d, got %d (fb=%s)", thrashBackoffInit*2, sc.fwdCache.thrashBackoff, fb)
 		}
 	})
 
@@ -428,9 +428,9 @@ func TestBug6ThrashingSelfHealingBackoff(t *testing.T) {
 		eng := compileDFAEngine(expr, len(re.SubexpNames())*2)
 		sc := &engineScratch{caps: make([]int, eng.numCap)}
 
-		_, fallback, route := eng.findSubmatchInto(sc, input)
-		if !fallback || route != routeStdlibFallback {
-			t.Fatalf("expected thrash fallback, got fallback=%v route=%s", fallback, route)
+		_, fb, route := eng.findSubmatchInto(sc, input)
+		if fb != FallbackDFAThrash || route != routeStdlibFallback {
+			t.Fatalf("expected thrash fallback, got fb=%s route=%s", fb, route)
 		}
 		if sc.fwdCache.thrashBackoff != thrashBackoffInit {
 			t.Fatalf("expected thrashBackoff=%d, got %d", thrashBackoffInit, sc.fwdCache.thrashBackoff)
@@ -459,9 +459,9 @@ func TestBug6ThrashingSelfHealingBackoff(t *testing.T) {
 
 		// Even 500 consecutive thrashing calls (reaching max backoff 256) never permanently lock out!
 		for i := 0; i < 500; i++ {
-			_, fallback, _ := eng.findSubmatchInto(sc, longA)
-			if !fallback {
-				t.Fatalf("iter %d expected thrash fallback", i)
+			_, fb, _ := eng.findSubmatchInto(sc, longA)
+			if fb != FallbackDFAThrash {
+				t.Fatalf("iter %d expected thrash fallback, got %s", i, fb)
 			}
 		}
 		if sc.fwdCache.thrashBackoff != thrashBackoffMax {
@@ -471,8 +471,8 @@ func TestBug6ThrashingSelfHealingBackoff(t *testing.T) {
 		// Once normal traffic resumes, it must self-heal within <= thrashBackoffMax+1 calls.
 		healed := false
 		for i := 0; i <= thrashBackoffMax+2; i++ {
-			matched, fallback, route := eng.findSubmatchInto(sc, "b")
-			if !fallback {
+			matched, fb, route := eng.findSubmatchInto(sc, "b")
+			if fb == FallbackNone {
 				if !matched || route != routeLazyDFABacktrack || !intSlicesEqual(wantB, sc.caps[:eng.numCap]) {
 					t.Fatalf("healed call %d unexpected: matched=%v route=%s caps=%v", i, matched, route, sc.caps[:eng.numCap])
 				}
@@ -496,9 +496,9 @@ func TestBug6ThrashingSelfHealingBackoff(t *testing.T) {
 		sc := &engineScratch{caps: make([]int, eng.numCap)}
 		bad := "a\xffb"
 		for i := 0; i < 10; i++ {
-			_, fallback, _ := eng.findSubmatchInto(sc, bad)
-			if !fallback {
-				t.Fatalf("iter %d expected UTF-8 fallback", i)
+			_, fb, _ := eng.findSubmatchInto(sc, bad)
+			if fb != FallbackInvalidUTF8 {
+				t.Fatalf("iter %d expected invalid_utf8 fallback, got %s", i, fb)
 			}
 		}
 		if sc.fwdCache.thrashBackoff != 0 || sc.fwdCache.thrashSkip != 0 {
@@ -599,9 +599,9 @@ func TestDefectAReservedRow0NoCacheWipe(t *testing.T) {
 
 	// Verify exact parity.
 	want := re.FindStringSubmatchIndex(input)
-	matched, fallback, _ := eng.findSubmatchInto(sc, input)
-	if fallback || !matched || !intSlicesEqual(want, sc.caps[:eng.numCap]) {
-		t.Fatalf("parity mismatch: matched=%v fallback=%v want=%v got=%v", matched, fallback, want, sc.caps[:eng.numCap])
+	matched, fb, _ := eng.findSubmatchInto(sc, input)
+	if fb != FallbackNone || !matched || !intSlicesEqual(want, sc.caps[:eng.numCap]) {
+		t.Fatalf("parity mismatch: matched=%v fb=%s want=%v got=%v", matched, fb, want, sc.caps[:eng.numCap])
 	}
 }
 
@@ -720,6 +720,103 @@ func TestCodexCacheCapNoSelfWipeOrQuadraticRealloc(t *testing.T) {
 		c.trimIfOversized()
 		if c.numStates != statesBefore || c.numStates == 0 {
 			t.Fatalf("healthy near-limit cache was wiped: %d -> %d", statesBefore, c.numStates)
+		}
+	})
+}
+
+// TestRunMetaRealPathsAndFallbackReasons verifies RunMeta reports exact execution
+// path and fallback reasons across Lazy DFA, Kill-Switch, invalid UTF-8, DFA thrash,
+// and backtracker cap without interfering with nil-meta hot paths.
+func TestRunMetaRealPathsAndFallbackReasons(t *testing.T) {
+	store := PatternStorage{defalutDenormalizedPatterns}
+
+	t.Run("lazy_dfa_and_kill_switch", func(t *testing.T) {
+		g, err := CompilePattern(`%{COMMONAPACHELOG}`, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line := `127.0.0.1 - - [23/Apr/2014:22:58:32 +0200] "GET /index.php HTTP/1.1" 404 207`
+
+		var meta RunMeta
+		_, err = g.RunWithMeta(line, true, &meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Path != RunPathLazyDFA || meta.FallbackReason != FallbackNone {
+			t.Fatalf("expected lazy_dfa/none, got %s/%s", meta.Path, meta.FallbackReason)
+		}
+
+		prev := DFAEngineEnabled()
+		SetDFAEngineEnabled(false)
+		defer SetDFAEngineEnabled(prev)
+
+		_, err = g.RunWithMeta(line, true, &meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Path != RunPathFallback || meta.FallbackReason != FallbackDFADisabled {
+			t.Fatalf("expected fallback/dfa_disabled, got %s/%s", meta.Path, meta.FallbackReason)
+		}
+	})
+
+	t.Run("invalid_utf8_fallback_reason", func(t *testing.T) {
+		g, err := CompilePattern(`a(?P<mid>.*)b`, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta RunMeta
+		_, err = g.RunWithMeta("a\xffb", false, &meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Path != RunPathFallback || meta.FallbackReason != FallbackInvalidUTF8 {
+			t.Fatalf("expected fallback/invalid_utf8, got %s/%s", meta.Path, meta.FallbackReason)
+		}
+	})
+
+	t.Run("dfa_thrash_fallback_reason", func(t *testing.T) {
+		expr := `^(?P<x>` + strings.Repeat(`a{1000}`, 7) + `)$`
+		g, err := CompilePattern(expr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta RunMeta
+		_, err = g.RunWithMeta(strings.Repeat("a", 7000), false, &meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Path != RunPathFallback || meta.FallbackReason != FallbackDFAThrash {
+			t.Fatalf("expected fallback/dfa_thrash, got %s/%s", meta.Path, meta.FallbackReason)
+		}
+	})
+
+	t.Run("backtrack_cap_fallback_reason", func(t *testing.T) {
+		expr := `^(?P<x>a)+a$`
+		g, err := CompilePattern(expr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta RunMeta
+		_, err = g.RunWithMeta(strings.Repeat("a", 20000), false, &meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Path != RunPathFallback || meta.FallbackReason != FallbackBacktrackCap {
+			t.Fatalf("expected fallback/backtrack_cap, got %s/%s", meta.Path, meta.FallbackReason)
+		}
+	})
+
+	t.Run("cache_mem_bytes_budget_accounting", func(t *testing.T) {
+		c := compiledRegexpCacheStore{entries: make(map[string]int)}
+		meta, err := c.getOrCompile(`^(?P<k>\w+)=(?P<v>\d+)$`)
+		if err != nil || meta == nil || meta.engine == nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		if meta.engine.memBytes() <= 0 {
+			t.Fatalf("expected positive byteNFA memBytes, got %d", meta.engine.memBytes())
+		}
+		if c.totalBytes < meta.engine.memBytes() {
+			t.Fatalf("cache totalBytes=%d should include byteNFA memBytes=%d", c.totalBytes, meta.engine.memBytes())
 		}
 	})
 }
