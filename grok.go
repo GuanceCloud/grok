@@ -16,6 +16,7 @@ type SubMatchName struct {
 	name []string
 
 	subexpIndex []int
+	dupIndices  [][]int // non-nil only when pattern has duplicate capture names; maps slot -> all subexp indexes for that name
 	subexpCount int
 }
 
@@ -279,7 +280,7 @@ func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string,
 
 	result := ensureStringBuffer(dst, len(g.subMatchNames.name))
 	for i := range g.subMatchNames.name {
-		result[i] = extractMatch(content, caps, g.subMatchNames.subexpIndex[i], trimSpace)
+		result[i] = g.extractSlot(content, caps, i, trimSpace)
 	}
 	if sc != nil {
 		eng.putScratch(sc)
@@ -323,7 +324,7 @@ func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, d
 
 	castDst := ensureAnyBuffer(dst, len(g.subMatchNames.name))
 	for i := range g.subMatchNames.name {
-		raw := extractMatch(content, caps, g.subMatchNames.subexpIndex[i], trimSpace)
+		raw := g.extractSlot(content, caps, i, trimSpace)
 		castDst[i], _ = castValue(raw, g.valueKinds[i])
 	}
 	if sc != nil {
@@ -359,7 +360,7 @@ func (g *GrokRegexp) runEachWithMeta(
 	}
 
 	for i, name := range g.subMatchNames.name {
-		raw := extractMatch(content, caps, g.subMatchNames.subexpIndex[i], trimSpace)
+		raw := g.extractSlot(content, caps, i, trimSpace)
 		kind := ValueKindRaw
 		if i < len(g.valueKinds) {
 			kind = g.valueKinds[i]
@@ -419,6 +420,25 @@ func (g *GrokRegexp) matchIndexes(content string) ([]int, error) {
 	}
 
 	return match, nil
+}
+
+func (g *GrokRegexp) extractSlot(content string, match []int, slot int, trimSpace bool) string {
+	if len(g.subMatchNames.dupIndices) > 0 {
+		if dups := g.subMatchNames.dupIndices[slot]; len(dups) > 1 {
+			// When multiple alternation/sequential groups share a capture name
+			// (e.g. HTTPD_ERRORLOG or (?:%{IPV4:ip}|\[%{IPV6:ip}\])), pick the
+			// rightmost participating (matched) subexpression instead of letting
+			// an unmatched branch overwrite a matched branch with "".
+			for j := len(dups) - 1; j >= 0; j-- {
+				idx := dups[j]
+				if match[2*idx] >= 0 && match[2*idx+1] >= 0 {
+					return extractMatch(content, match, idx, trimSpace)
+				}
+			}
+			return ""
+		}
+	}
+	return extractMatch(content, match, g.subMatchNames.subexpIndex[slot], trimSpace)
 }
 
 func extractMatch(content string, match []int, idx int, trimSpace bool) string {

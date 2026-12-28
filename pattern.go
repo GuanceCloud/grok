@@ -761,19 +761,34 @@ func compileRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
 	}
 	nameIndex := make(map[string]int, len(subexpNames))
 
+	hasDup := false
 	for i, name := range subexpNames {
 		if name == "" {
 			continue
 		}
 
-		if j, ok := nameIndex[name]; ok {
-			subMatchNames.subexpIndex[j] = i
+		if _, ok := nameIndex[name]; ok {
+			hasDup = true
 		} else {
 			nameIndex[name] = len(subMatchNames.name)
 		}
 
 		subMatchNames.name = append(subMatchNames.name, name)
 		subMatchNames.subexpIndex = append(subMatchNames.subexpIndex, i)
+	}
+
+	if hasDup {
+		byName := make(map[string][]int, len(nameIndex))
+		for slot, name := range subMatchNames.name {
+			byName[name] = append(byName[name], subMatchNames.subexpIndex[slot])
+		}
+		dupIndices := make([][]int, len(subMatchNames.name))
+		for slot, name := range subMatchNames.name {
+			if idxs := byName[name]; len(idxs) > 1 {
+				dupIndices[slot] = idxs
+			}
+		}
+		subMatchNames.dupIndices = dupIndices
 	}
 
 	return &compiledRegexpMeta{
