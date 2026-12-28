@@ -144,6 +144,13 @@ func (e *dfaEngine) putScratch(sc *engineScratch) {
 	e.scratchPool.Put(sc)
 }
 
+func (e *dfaEngine) memBytes() int {
+	if e == nil || e.nfa == nil {
+		return 0
+	}
+	return e.nfa.memBytes()
+}
+
 func (e *dfaEngine) getRevNFA() *revNFA {
 	e.revOnce.Do(func() {
 		e.rev = buildReverseNFA(e.nfa)
@@ -170,11 +177,13 @@ func indexLiteral(s, lit string, from int) int {
 }
 
 // matchString checks if the pattern matches content (boolean only, stops on first match).
-func (e *dfaEngine) matchString(content string, fallbackRe *regexp.Regexp) bool {
+// Returns (matched, fallbackReason), where fallbackReason == FallbackNone indicates
+// execution completed on the Lazy DFA path without falling back to stdlib regexp.
+func (e *dfaEngine) matchString(content string, fallbackRe *regexp.Regexp) (bool, FallbackReason) {
 	nfa := e.nfa
 	if req := nfa.requiredLiteral; len(req) > 0 {
 		if indexLiteral(content, req, 0) < 0 {
-			return false
+			return false, FallbackNone
 		}
 	}
 
@@ -182,12 +191,12 @@ func (e *dfaEngine) matchString(content string, fallbackRe *regexp.Regexp) bool 
 	if pref := nfa.literalPrefix; len(pref) > 0 {
 		if nfa.isAnchoredStart {
 			if !strings.HasPrefix(content, pref) {
-				return false
+				return false, FallbackNone
 			}
 		} else {
 			pos := indexLiteral(content, pref, 0)
 			if pos < 0 {
-				return false
+				return false, FallbackNone
 			}
 			startPos = pos
 		}
@@ -196,21 +205,25 @@ func (e *dfaEngine) matchString(content string, fallbackRe *regexp.Regexp) bool 
 	sc := e.getScratch()
 	_, _, fst := sc.fwdCache.searchForward(nfa, content, startPos, nfa.isAnchoredStart, true)
 	e.putScratch(sc)
-	if fst == dfaFallbackThrash || fst == dfaFallbackUTF8 {
-		return fallbackRe.MatchString(content)
+	if fst == dfaFallbackThrash {
+		return fallbackRe.MatchString(content), FallbackDFAThrash
 	}
-	return fst == dfaMatch
+	if fst == dfaFallbackUTF8 {
+		return fallbackRe.MatchString(content), FallbackInvalidUTF8
+	}
+	return fst == dfaMatch, FallbackNone
 }
 
 // findSubmatchInto fills sc.caps[0:e.numCap] on match.
-// Returns (matched, needFallback, route).
-func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, bool, execRoute) {
+// Returns (matched, fallbackReason, route), where fallbackReason == FallbackNone
+// means execution completed on the Lazy DFA path without needing stdlib fallback.
+func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, FallbackReason, execRoute) {
 	nfa := e.nfa
 
 	// 1. Sound SIMD literal prefilter (required substring + optional literal prefix).
 	if req := nfa.requiredLiteral; len(req) > 0 {
 		if indexLiteral(content, req, 0) < 0 {
-			return false, false, routePrefilterReject
+			return false, FallbackNone, routePrefilterReject
 		}
 	}
 
@@ -218,12 +231,12 @@ func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, b
 	if pref := nfa.literalPrefix; len(pref) > 0 {
 		if nfa.isAnchoredStart {
 			if !strings.HasPrefix(content, pref) {
-				return false, false, routePrefilterReject
+				return false, FallbackNone, routePrefilterReject
 			}
 		} else {
 			pos := indexLiteral(content, pref, 0)
 			if pos < 0 {
-				return false, false, routePrefilterReject
+				return false, FallbackNone, routePrefilterReject
 			}
 			startPos = pos
 		}
@@ -231,11 +244,14 @@ func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, b
 
 	// 2. Forward Lazy DFA locates exact Leftmost-First match end (and proves whether start == startPos).
 	end, matchedOrigin, fst := sc.fwdCache.searchForward(nfa, content, startPos, nfa.isAnchoredStart, false)
-	if fst == dfaFallbackThrash || fst == dfaFallbackUTF8 {
-		return false, true, routeStdlibFallback
+	if fst == dfaFallbackThrash {
+		return false, FallbackDFAThrash, routeStdlibFallback
+	}
+	if fst == dfaFallbackUTF8 {
+		return false, FallbackInvalidUTF8, routeStdlibFallback
 	}
 	if fst == dfaNoMatch {
-		return false, false, routeLazyDFABacktrack
+		return false, FallbackNone, routeLazyDFABacktrack
 	}
 
 	// 3. Reverse Lazy DFA locates exact match start (skipped whenever anchored or matchedOrigin == true).
@@ -244,8 +260,14 @@ func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, b
 		rev := e.getRevNFA()
 		var rst dfaStatus
 		start, rst = sc.revCache.searchReverse(rev, content, end)
+		if rst == dfaFallbackThrash {
+			return false, FallbackDFAThrash, routeStdlibFallback
+		}
+		if rst == dfaFallbackUTF8 {
+			return false, FallbackInvalidUTF8, routeStdlibFallback
+		}
 		if rst != dfaMatch {
-			return false, true, routeStdlibFallback
+			return false, FallbackDFAThrash, routeStdlibFallback
 		}
 	}
 
@@ -253,14 +275,14 @@ func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, b
 	if e.numCap <= 2 {
 		sc.caps[0] = start
 		sc.caps[1] = end
-		return true, false, routeLazyDFABacktrack
+		return true, FallbackNone, routeLazyDFABacktrack
 	}
 
 	// 5. Windowed Pooled Backtracker extracts exact captures strictly inside [start, end].
 	if runBacktrack(nfa, sc, content, start, end, true) == btMatch {
-		return true, false, routeLazyDFABacktrack
+		return true, FallbackNone, routeLazyDFABacktrack
 	}
-	return false, true, routeStdlibFallback
+	return false, FallbackBacktrackCap, routeStdlibFallback
 }
 
 // backtrackBitsFit computes (winLen+1)*numVis <= maxBits without signed int overflow (safe on 32-bit).
@@ -495,10 +517,10 @@ func (g *GrokRegexp) findSubmatchIndexWithRoute(content string) ([]int, execRout
 	if g == nil || g.re == nil {
 		return nil, routeStdlibFallback
 	}
-	if eng := g.activeEngine(); eng != nil {
+	if eng, _ := g.activeEngine(); eng != nil {
 		sc := eng.getScratch()
-		matched, fallback, route := eng.findSubmatchInto(sc, content)
-		if !fallback {
+		matched, fb, route := eng.findSubmatchInto(sc, content)
+		if fb == FallbackNone {
 			if !matched {
 				eng.putScratch(sc)
 				return nil, route

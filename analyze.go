@@ -212,7 +212,7 @@ func evaluatePatternRisk(stats *PatternStats, nestedWildcard bool) {
 	switch {
 	case stats.NumInst >= numInstAnchoredCriticalThreshold:
 		bumpRisk(RiskCritical)
-		addWarning(fmt.Sprintf("very large NFA (%d instructions; exceeds %d-instruction bitState limit and falls back to PikeVM)", stats.NumInst, bitStateMaxProgInst))
+		addWarning(fmt.Sprintf("very large NFA (%d instructions; increases DFA state/memory pressure and falls back to PikeVM on stdlib)", stats.NumInst))
 		addSuggestion("simplify or split heavy sub-patterns (such as IPV6/IPORHOST or large alternations) to reduce NFA instruction count")
 	case stats.NumInst >= numInstCriticalThreshold:
 		if stats.AnchoredStart {
@@ -220,7 +220,7 @@ func evaluatePatternRisk(stats *PatternStats, nestedWildcard bool) {
 		} else {
 			bumpRisk(RiskCritical)
 		}
-		addWarning(fmt.Sprintf("very large NFA (%d instructions; exceeds %d-instruction bitState limit and falls back to PikeVM)", stats.NumInst, bitStateMaxProgInst))
+		addWarning(fmt.Sprintf("very large NFA (%d instructions; increases DFA state/memory pressure and stdlib PikeVM fallback cost)", stats.NumInst))
 		addSuggestion("simplify or split heavy sub-patterns (such as IPV6/IPORHOST or large alternations) to reduce NFA instruction count")
 	case stats.NumInst >= numInstHighThreshold:
 		if stats.AnchoredStart {
@@ -228,12 +228,12 @@ func evaluatePatternRisk(stats *PatternStats, nestedWildcard bool) {
 		} else {
 			bumpRisk(RiskHigh)
 		}
-		addWarning(fmt.Sprintf("large NFA (%d instructions; exceeds %d-instruction bitState limit and falls back to PikeVM)", stats.NumInst, bitStateMaxProgInst))
+		addWarning(fmt.Sprintf("large NFA (%d instructions; increases compile/backtrack cost and stdlib PikeVM fallback cost)", stats.NumInst))
 		addSuggestion("simplify heavy sub-patterns (such as IPV6/IPORHOST) or narrow character classes to shrink the NFA")
 	case stats.NumInst > numInstMediumThreshold:
 		bumpRisk(RiskMedium)
-		addWarning(fmt.Sprintf("NFA exceeds %d-instruction bitState limit (%d instructions); stdlib regexp uses PikeVM", bitStateMaxProgInst, stats.NumInst))
-		addSuggestion("reduce NFA size below 500 instructions or anchor the pattern to limit PikeVM scanning")
+		addWarning(fmt.Sprintf("NFA exceeds %d instructions (%d instructions; exceeds stdlib bitState cap on fallback)", bitStateMaxProgInst, stats.NumInst))
+		addSuggestion("reduce NFA size below 500 instructions or anchor the pattern to limit scan and backtrack work")
 	}
 
 	switch {

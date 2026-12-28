@@ -24,14 +24,14 @@ const (
 )
 
 const (
-	maxCompiledRegexpCacheEntries  = 4096
-	maxCompiledRegexpCacheKeyBytes = 16 << 20
-	maxCachedRegexpBytes           = 256 << 10
-	maxDenormalizedPatternBytes    = 4 << 20
-	maxDenormalizedMapBytes        = 32 << 20
-	maxPatternExpansionDepth       = 128
-	maxPatternRefsPerPattern       = 100000
-	maxPatternFileLineBytes        = 4 << 20
+	maxCompiledRegexpCacheEntries = 4096
+	maxCompiledRegexpCacheBytes   = 64 << 20 // combined key + compiled byteNFA budget
+	maxCachedRegexpBytes          = 256 << 10
+	maxDenormalizedPatternBytes   = 4 << 20
+	maxDenormalizedMapBytes       = 32 << 20
+	maxPatternExpansionDepth      = 128
+	maxPatternRefsPerPattern      = 100000
+	maxPatternFileLineBytes       = 4 << 20
 )
 
 var (
@@ -64,9 +64,10 @@ type compiledRegexpMeta struct {
 }
 
 type cachedRegexpSlot struct {
-	key  string
-	meta *compiledRegexpMeta
-	used uint32
+	key      string
+	meta     *compiledRegexpMeta
+	memBytes int
+	used     uint32
 }
 
 type compileCall struct {
@@ -182,9 +183,12 @@ func (c *compiledRegexpCacheStore) putLocked(key string, meta *compiledRegexpMet
 		return c.slots[idx].meta
 	}
 
-	keyBytes := len(key)
+	entryBytes := len(key)
+	if meta != nil && meta.engine != nil {
+		entryBytes += meta.engine.memBytes()
+	}
 	for len(c.entries) >= maxCompiledRegexpCacheEntries ||
-		(c.totalBytes+keyBytes > maxCompiledRegexpCacheKeyBytes && len(c.entries) > 0) {
+		(c.totalBytes+entryBytes > maxCompiledRegexpCacheBytes && len(c.entries) > 0) {
 		c.evictOneLocked()
 	}
 
@@ -192,13 +196,13 @@ func (c *compiledRegexpCacheStore) putLocked(key string, meta *compiledRegexpMet
 	if n := len(c.freeSlots); n > 0 {
 		idx = c.freeSlots[n-1]
 		c.freeSlots = c.freeSlots[:n-1]
-		c.slots[idx] = cachedRegexpSlot{key: key, meta: meta, used: 0}
+		c.slots[idx] = cachedRegexpSlot{key: key, meta: meta, memBytes: entryBytes, used: 0}
 	} else {
 		idx = len(c.slots)
-		c.slots = append(c.slots, cachedRegexpSlot{key: key, meta: meta, used: 0})
+		c.slots = append(c.slots, cachedRegexpSlot{key: key, meta: meta, memBytes: entryBytes, used: 0})
 	}
 	c.entries[key] = idx
-	c.totalBytes += keyBytes
+	c.totalBytes += entryBytes
 	return meta
 }
 
@@ -222,7 +226,7 @@ func (c *compiledRegexpCacheStore) evictOneLocked() {
 			continue
 		}
 		delete(c.entries, slot.key)
-		c.totalBytes -= len(slot.key)
+		c.totalBytes -= slot.memBytes
 		*slot = cachedRegexpSlot{}
 		c.freeSlots = append(c.freeSlots, idx)
 		return
@@ -1008,7 +1012,7 @@ var defalutPatterns = map[string]string{
 	"CISCOMAC":             `(?:(?:[A-Fa-f0-9]{4}\.){2}[A-Fa-f0-9]{4})`,
 	"WINDOWSMAC":           `(?:(?:[A-Fa-f0-9]{2}-){5}[A-Fa-f0-9]{2})`,
 	"COMMONMAC":            `(?:(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2})`,
-	"IPV6":                 `(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}(?:[0-9A-Fa-f]{1,4}|:))|(?:(?:[0-9A-Fa-f]{1,4}:){6}(?::[0-9A-Fa-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(?:(?:[0-9A-Fa-f]{1,4}:){5}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,2})|:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(?:(?:[0-9A-Fa-f]{1,4}:){4}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,3})|(?:(?::[0-9A-Fa-f]{1,4})?:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){3}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,4})|(?:(?::[0-9A-Fa-f]{1,4}){0,2}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){2}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,5})|(?:(?::[0-9A-Fa-f]{1,4}){0,3}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){1}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|(?:(?::[0-9A-Fa-f]{1,4}){0,4}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?::(?:(?:(?::[0-9A-Fa-f]{1,4}){1,7})|(?:(?::[0-9A-Fa-f]{1,4}){0,5}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:)))(?:%.+)?`,
+	"IPV6":                 `(?:[0-9A-Fa-f]{1,4}:(?:(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{0,4}|(?::[0-9A-Fa-f]{1,4})?)|(?::[0-9A-Fa-f]{1,4}){0,2})|(?::[0-9A-Fa-f]{1,4}){0,3})|(?::[0-9A-Fa-f]{1,4}){0,4})|(?::[0-9A-Fa-f]{1,4}){0,5}):[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{0,4}|(?::[0-9A-Fa-f]{1,4})?)|(?::[0-9A-Fa-f]{1,4}){0,2})|(?::[0-9A-Fa-f]{1,4}){0,3})|(?::[0-9A-Fa-f]{1,4}){0,4}):(?:(?:2(?:5[0-5]|[0-4]\d)|(?:1\d|[1-9])?\d)(?:\.(?:2(?:5[0-5]|[0-4]\d)|(?:1\d|[1-9])?\d)){3})|(?:[0-9A-Fa-f]{1,4}:){0,6}:)|::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}|(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:2(?:5[0-5]|[0-4]\d)|(?:1\d|[1-9])?\d)(?:\.(?:2(?:5[0-5]|[0-4]\d)|(?:1\d|[1-9])?\d)){3})|))(?:%.+)?`,
 	"IPV4":                 `(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)`,
 	"IP":                   `(?:%{IPV6}|%{IPV4})`,
 	"HOSTNAME":             `\b(?:[0-9A-Za-z][0-9A-Za-z-]{0,62})(?:\.(?:[0-9A-Za-z][0-9A-Za-z-]{0,62}))*(?:\.?|\b)`,

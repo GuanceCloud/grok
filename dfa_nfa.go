@@ -114,6 +114,15 @@ type trieKey struct {
 	len  uint16
 }
 
+// memBytes estimates the static heap footprint of the compiled byteNFA tables.
+func (n *byteNFA) memBytes() int {
+	if n == nil {
+		return 0
+	}
+	return cap(n.insts)*24 + cap(n.edges)*8 + cap(n.asciiSets)*16 +
+		cap(n.classRep) + cap(n.classIsWord) + len(n.literalPrefix) + len(n.requiredLiteral)
+}
+
 const maxByteNFAInsts = 16384
 
 // compileByteNFA parses and compiles denormalized using Go's regexp/syntax.Perl
@@ -128,8 +137,12 @@ func compileByteNFA(denormalized string, numCap int) (*byteNFA, error) {
 	if err != nil {
 		return nil, err
 	}
+	return compileByteNFAFromParsed(re, prog, numCap), nil
+}
+
+func compileByteNFAFromParsed(re *syntax.Regexp, prog *syntax.Prog, numCap int) *byteNFA {
 	if len(prog.Inst) == 0 || len(prog.Inst) > maxByteNFAInsts {
-		return nil, nil
+		return nil
 	}
 	if prog.NumCap > numCap {
 		numCap = prog.NumCap
@@ -141,7 +154,7 @@ func compileByteNFA(denormalized string, numCap int) (*byteNFA, error) {
 			insts:           make([]nfaInst, len(prog.Inst), len(prog.Inst)+32),
 			anchoredStart:   uint32(prog.Start),
 			numCap:          numCap,
-			isAnchoredStart: isStrictlyAnchoredStart(re),
+			isAnchoredStart: newASTAnalyzer().isAnchoredStart(re),
 			literalPrefix:   prefix,
 			requiredLiteral: reqLit,
 		},
@@ -177,10 +190,10 @@ func compileByteNFA(denormalized string, numCap int) (*byteNFA, error) {
 		case syntax.InstRuneAnyNotNL:
 			b.compileRuneRanges(uint32(i), []runeInterval{{0, '\n' - 1}, {'\n' + 1, unicode.MaxRune}}, true, inst.Out)
 		default:
-			return nil, nil
+			return nil
 		}
 		if len(b.nfa.insts) > maxByteNFAInsts {
-			return nil, nil
+			return nil
 		}
 	}
 
@@ -209,7 +222,7 @@ func compileByteNFA(denormalized string, numCap int) (*byteNFA, error) {
 	}
 
 	if len(b.nfa.insts) > maxByteNFAInsts {
-		return nil, nil
+		return nil
 	}
 
 	// Short-circuit pure nfaNop chains so execution and closures skip them.
@@ -221,10 +234,10 @@ func compileByteNFA(denormalized string, numCap int) (*byteNFA, error) {
 	// Partition [0..255] into minimal byte equivalence classes.
 	b.nfa.computeByteClasses()
 
-	// Compute backtracker visited IDs for nodes with in-degree >= 2.
+	// Compute backtracker visited IDs for nodes with distinct in-degree >= 2.
 	b.nfa.computeBTVisIDs()
 
-	return b.nfa, nil
+	return b.nfa
 }
 
 type nfaBuilder struct {
@@ -964,61 +977,7 @@ func (n *byteNFA) matchByte(inst *nfaInst, b uint8) (uint32, bool) {
 	return 0, false
 }
 
-// --- Static AST Analysis: Strict Anchoring & Sound Literal Extraction ---
-
-func isStrictlyAnchoredStart(re *syntax.Regexp) bool {
-	if re == nil {
-		return false
-	}
-	switch re.Op {
-	case syntax.OpBeginText:
-		return true
-	case syntax.OpCapture:
-		return len(re.Sub) == 1 && isStrictlyAnchoredStart(re.Sub[0])
-	case syntax.OpConcat:
-		for _, sub := range re.Sub {
-			if isStrictlyAnchoredStart(sub) {
-				return true
-			}
-			if !isAlwaysZeroWidth(sub) {
-				return false
-			}
-		}
-		return false
-	case syntax.OpAlternate:
-		if len(re.Sub) == 0 {
-			return false
-		}
-		for _, sub := range re.Sub {
-			if !isStrictlyAnchoredStart(sub) {
-				return false
-			}
-		}
-		return true
-	case syntax.OpPlus:
-		return len(re.Sub) == 1 && isStrictlyAnchoredStart(re.Sub[0])
-	case syntax.OpRepeat:
-		return re.Min >= 1 && len(re.Sub) == 1 && isStrictlyAnchoredStart(re.Sub[0])
-	default:
-		return false
-	}
-}
-
-func isAlwaysZeroWidth(re *syntax.Regexp) bool {
-	if re == nil {
-		return false
-	}
-	switch re.Op {
-	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
-		syntax.OpBeginText, syntax.OpEndText,
-		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
-		return true
-	case syntax.OpCapture:
-		return len(re.Sub) == 1 && isAlwaysZeroWidth(re.Sub[0])
-	default:
-		return false
-	}
-}
+// --- Static AST Analysis: Sound Literal Extraction ---
 
 func safeLiteralString(runes []rune, flags syntax.Flags) (string, bool) {
 	if flags&syntax.FoldCase != 0 || len(runes) == 0 {

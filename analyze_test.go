@@ -167,7 +167,7 @@ func TestAnalyzePatternWildcardsAndNesting(t *testing.T) {
 func TestAnalyzePatternBuiltinHighNumInst(t *testing.T) {
 	store := PatternStorage{CopyDenormalizedDefalutPatterns()}
 
-	t.Run("IPV6 high NumInst", func(t *testing.T) {
+	t.Run("IPV6 slimmed NumInst", func(t *testing.T) {
 		gp, err := DenormalizePattern("%{IPV6:ip}", store)
 		require.NoError(t, err)
 
@@ -175,24 +175,30 @@ func TestAnalyzePatternBuiltinHighNumInst(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, len(gp.Denormalized()), stats.DenormalizedBytes)
-		assert.Greater(t, stats.NumInst, 1000)
+		assert.Greater(t, stats.NumInst, 500)
+		assert.LessOrEqual(t, stats.NumInst, 650)
 		assert.Equal(t, 1, stats.NumCaptureGroups)
 		assert.Equal(t, 1, stats.NamedCaptures)
 		assert.False(t, stats.AnchoredStart)
 		assert.False(t, stats.AnchoredEnd)
 		assert.Equal(t, expectedMaxBitState(stats.NumInst), stats.MaxBitStateInputBytes)
-		assert.Equal(t, RiskHigh, stats.Risk)
+		assert.Equal(t, RiskMedium, stats.Risk)
 		assert.NotEmpty(t, stats.Warnings)
 		assert.NotEmpty(t, stats.Suggestions)
 
-		// Anchoring reduces risk vs unanchored IPV6.
-		anchoredGP, err := DenormalizePattern("^%{IPV6:ip}$", store)
+		// Anchoring reduces risk vs unanchored high-NumInst pattern.
+		unanchHigh, err := DenormalizePattern("%{COMMONAPACHELOG}", store)
 		require.NoError(t, err)
-		anchoredStats, err := anchoredGP.Analyze()
+		unanchStats, err := unanchHigh.Analyze()
+		require.NoError(t, err)
+
+		anchoredHigh, err := DenormalizePattern("^%{COMMONAPACHELOG}$", store)
+		require.NoError(t, err)
+		anchoredStats, err := anchoredHigh.Analyze()
 		require.NoError(t, err)
 		assert.True(t, anchoredStats.AnchoredStart)
 		assert.True(t, anchoredStats.AnchoredEnd)
-		assert.Less(t, anchoredStats.Risk, stats.Risk)
+		assert.Less(t, anchoredStats.Risk, unanchStats.Risk)
 	})
 
 	t.Run("COMMONAPACHELOG high NumInst and Stats parity", func(t *testing.T) {
@@ -206,7 +212,7 @@ func TestAnalyzePatternBuiltinHighNumInst(t *testing.T) {
 		gStats := g.Stats()
 
 		assert.Equal(t, gpStats, gStats)
-		assert.Greater(t, gStats.NumInst, 1500)
+		assert.Greater(t, gStats.NumInst, 1000)
 		assert.Equal(t, g.MatchCount(), gStats.NamedCaptures)
 		assert.Equal(t, gStats.NamedCaptures, gStats.NumCaptureGroups)
 		assert.False(t, gStats.AnchoredStart)
@@ -216,13 +222,25 @@ func TestAnalyzePatternBuiltinHighNumInst(t *testing.T) {
 		assert.NotEmpty(t, gStats.Suggestions)
 	})
 
-	t.Run("HTTPD_ERRORLOG critical NumInst", func(t *testing.T) {
+	t.Run("HTTPD_ERRORLOG and synthetic critical NumInst", func(t *testing.T) {
 		g, err := CompilePattern("%{HTTPD_ERRORLOG}", store)
 		require.NoError(t, err)
 		stats := g.Stats()
-		assert.GreaterOrEqual(t, stats.NumInst, 2500)
-		assert.Equal(t, RiskCritical, stats.Risk)
+		assert.Greater(t, stats.NumInst, 1500)
+		assert.GreaterOrEqual(t, stats.Risk, RiskHigh)
 		assert.Equal(t, expectedMaxBitState(stats.NumInst), stats.MaxBitStateInputBytes)
+
+		// Synthetic 2500..4999 inst pattern -> RiskCritical unanchored, RiskHigh anchored.
+		critParts := make([]string, 240)
+		for i := range critParts {
+			critParts[i] = fmt.Sprintf("c%d_crit_%03d_tok", i%10, i)
+		}
+		critExpr := strings.Join(critParts, "|")
+		critStats, err := AnalyzePattern(critExpr)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, critStats.NumInst, 2500)
+		assert.Less(t, critStats.NumInst, 5000)
+		assert.Equal(t, RiskCritical, critStats.Risk)
 	})
 
 	t.Run("simple WORD pattern is low risk", func(t *testing.T) {
@@ -294,10 +312,12 @@ func TestAnalyzePatternCapturesHugeAndErrors(t *testing.T) {
 		assert.NotEmpty(t, medStats.Warnings)
 
 		// Anchored 2500..4999 inst pattern -> RiskHigh.
-		store := PatternStorage{CopyDenormalizedDefalutPatterns()}
-		anchoredErrLog, err := CompilePattern("^%{HTTPD_ERRORLOG}$", store)
+		critParts := make([]string, 240)
+		for i := range critParts {
+			critParts[i] = fmt.Sprintf("c%d_crit_%03d_tok", i%10, i)
+		}
+		anchoredErrStats, err := AnalyzePattern("^(?:" + strings.Join(critParts, "|") + ")$")
 		require.NoError(t, err)
-		anchoredErrStats := anchoredErrLog.Stats()
 		assert.True(t, anchoredErrStats.AnchoredStart)
 		assert.GreaterOrEqual(t, anchoredErrStats.NumInst, 2500)
 		assert.Less(t, anchoredErrStats.NumInst, 5000)

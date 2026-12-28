@@ -75,9 +75,9 @@ func checkFullEngineParity(t testing.TB, expr string, eng *dfaEngine, re *regexp
 
 	// 1. Full engine findSubmatchInto
 	sc := eng.getScratch()
-	matched, fallback, _ := eng.findSubmatchInto(sc, input)
+	matched, fb, _ := eng.findSubmatchInto(sc, input)
 	var got []int
-	if fallback {
+	if fb != FallbackNone {
 		got = re.FindStringSubmatchIndex(input)
 	} else if matched {
 		got = make([]int, eng.numCap)
@@ -91,7 +91,7 @@ func checkFullEngineParity(t testing.TB, expr string, eng *dfaEngine, re *regexp
 	}
 
 	// 2. Boolean matchString
-	gotMatch := eng.matchString(input, re)
+	gotMatch, _ := eng.matchString(input, re)
 	if gotMatch != wantMatch {
 		t.Fatalf("matchString mismatch\n  pattern: %q\n  input:   %q (%x)\n  want:    %v\n  got:     %v",
 			expr, input, []byte(input), wantMatch, gotMatch)
@@ -453,9 +453,9 @@ func FuzzDFAParity(f *testing.F) {
 		}
 		want := re.FindStringSubmatchIndex(input)
 		sc := eng.getScratch()
-		matched, fallback, _ := eng.findSubmatchInto(sc, input)
+		matched, fb, _ := eng.findSubmatchInto(sc, input)
 		var got []int
-		if fallback {
+		if fb != FallbackNone {
 			got = re.FindStringSubmatchIndex(input)
 		} else if matched {
 			got = make([]int, eng.numCap)
@@ -467,7 +467,8 @@ func FuzzDFAParity(f *testing.F) {
 			t.Fatalf("FuzzDFAParity mismatch:\n  expr:  %q\n  input: %q (%x)\n  want:  %v\n  got:   %v",
 				expr, input, []byte(input), want, got)
 		}
-		if gotM, wantM := eng.matchString(input, re), re.MatchString(input); gotM != wantM {
+		gotM, _ := eng.matchString(input, re)
+		if wantM := re.MatchString(input); gotM != wantM {
 			t.Fatalf("FuzzDFAParity matchString mismatch:\n  expr:  %q\n  input: %q (%x)\n  want:  %v\n  got:   %v",
 				expr, input, []byte(input), wantM, gotM)
 		}
