@@ -54,6 +54,7 @@ type patternRef struct {
 
 type compiledRegexpMeta struct {
 	re            *regexp.Regexp
+	engine        *dfaEngine
 	subMatchNames SubMatchName
 	nameIndex     map[string]int
 
@@ -723,6 +724,7 @@ func compileDenormalizedPattern(gP *GrokPattern) (*GrokRegexp, error) {
 	return &GrokRegexp{
 		grokPattern:   gP,
 		re:            meta.re,
+		engine:        meta.engine,
 		meta:          meta,
 		subMatchNames: meta.subMatchNames,
 		nameIndex:     meta.nameIndex,
@@ -772,6 +774,7 @@ func compileRegexpMeta(denormalized string) (*compiledRegexpMeta, error) {
 
 	return &compiledRegexpMeta{
 		re:            re,
+		engine:        compileDFAEngine(denormalized, len(subexpNames)*2),
 		subMatchNames: subMatchNames,
 		nameIndex:     nameIndex,
 		denormalized:  denormalized,

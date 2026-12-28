@@ -23,6 +23,7 @@ type SubMatchName struct {
 type GrokRegexp struct {
 	grokPattern   *GrokPattern
 	re            *regexp.Regexp
+	engine        *dfaEngine
 	meta          *compiledRegexpMeta
 	subMatchNames SubMatchName
 	nameIndex     map[string]int
@@ -205,6 +206,20 @@ func (g *GrokRegexp) RunWithMeta(content string, trimSpace bool, meta *RunMeta) 
 	return g.runToWithMeta(content, trimSpace, nil, meta)
 }
 
+func (g *GrokRegexp) activeEngine() *dfaEngine {
+	if g == nil || g.engine == nil || !DFAEngineEnabled() {
+		return nil
+	}
+	return g.engine
+}
+
+func (g *GrokRegexp) matchStringOnly(content string) bool {
+	if eng := g.activeEngine(); eng != nil {
+		return eng.matchString(content, g.re)
+	}
+	return g.re.MatchString(content)
+}
+
 func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string, meta *RunMeta) ([]string, error) {
 	g.initRunMeta(meta)
 	if g == nil || g.re == nil {
@@ -212,10 +227,33 @@ func (g *GrokRegexp) runToWithMeta(content string, trimSpace bool, dst []string,
 	}
 
 	if len(g.subMatchNames.name) == 0 {
-		if !g.re.MatchString(content) {
+		if !g.matchStringOnly(content) {
 			return nil, ErrMismatch
 		}
 		return ensureStringBuffer(dst, 0), nil
+	}
+
+	if eng := g.activeEngine(); eng != nil {
+		sc := eng.getScratch()
+		matched, fallback, _ := eng.findSubmatchInto(sc, content)
+		if !fallback {
+			if !matched {
+				eng.putScratch(sc)
+				return nil, ErrMismatch
+			}
+			caps := sc.caps
+			if g.subMatchNames.subexpCount*2 != len(caps) {
+				eng.putScratch(sc)
+				return nil, ErrMismatch
+			}
+			result := ensureStringBuffer(dst, len(g.subMatchNames.name))
+			for i := range g.subMatchNames.name {
+				result[i] = extractMatch(content, caps, g.subMatchNames.subexpIndex[i], trimSpace)
+			}
+			eng.putScratch(sc)
+			return result, nil
+		}
+		eng.putScratch(sc)
 	}
 
 	match, err := g.matchIndexes(content)
@@ -255,10 +293,34 @@ func (g *GrokRegexp) runWithTypeInfoToWithMeta(content string, trimSpace bool, d
 	}
 
 	if len(g.subMatchNames.name) == 0 {
-		if !g.re.MatchString(content) {
+		if !g.matchStringOnly(content) {
 			return nil, ErrMismatch
 		}
 		return ensureAnyBuffer(dst, 0), nil
+	}
+
+	if eng := g.activeEngine(); eng != nil {
+		sc := eng.getScratch()
+		matched, fallback, _ := eng.findSubmatchInto(sc, content)
+		if !fallback {
+			if !matched {
+				eng.putScratch(sc)
+				return nil, ErrMismatch
+			}
+			caps := sc.caps
+			if g.subMatchNames.subexpCount*2 != len(caps) {
+				eng.putScratch(sc)
+				return nil, ErrMismatch
+			}
+			castDst := ensureAnyBuffer(dst, len(g.subMatchNames.name))
+			for i := range g.subMatchNames.name {
+				raw := extractMatch(content, caps, g.subMatchNames.subexpIndex[i], trimSpace)
+				castDst[i], _ = castValue(raw, g.valueKinds[i])
+			}
+			eng.putScratch(sc)
+			return castDst, nil
+		}
+		eng.putScratch(sc)
 	}
 
 	match, err := g.matchIndexes(content)
@@ -288,10 +350,38 @@ func (g *GrokRegexp) runEachWithMeta(
 	}
 
 	if len(g.subMatchNames.name) == 0 || fn == nil {
-		if !g.re.MatchString(content) {
+		if !g.matchStringOnly(content) {
 			return ErrMismatch
 		}
 		return nil
+	}
+
+	if eng := g.activeEngine(); eng != nil {
+		sc := eng.getScratch()
+		matched, fallback, _ := eng.findSubmatchInto(sc, content)
+		if !fallback {
+			if !matched {
+				eng.putScratch(sc)
+				return ErrMismatch
+			}
+			defer eng.putScratch(sc)
+			caps := sc.caps
+			if g.subMatchNames.subexpCount*2 != len(caps) {
+				return ErrMismatch
+			}
+			for i, name := range g.subMatchNames.name {
+				raw := extractMatch(content, caps, g.subMatchNames.subexpIndex[i], trimSpace)
+				kind := ValueKindRaw
+				if i < len(g.valueKinds) {
+					kind = g.valueKinds[i]
+				}
+				if !fn(i, name, raw, kind) {
+					return nil
+				}
+			}
+			return nil
+		}
+		eng.putScratch(sc)
 	}
 
 	match, err := g.matchIndexes(content)
