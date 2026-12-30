@@ -97,9 +97,9 @@ func checkFullEngineParity(t testing.TB, expr string, eng *dfaEngine, re *regexp
 			expr, input, []byte(input), wantMatch, gotMatch)
 	}
 
-	// 3. Also directly test Forward+Reverse Lazy DFA + Windowed Backtracker (including matchedOrigin soundness!)
+	// 3. Also directly test Forward+Reverse Lazy DFA + Windowed Backtracker (including provenStart soundness!)
 	sc2 := eng.getScratch()
-	end, matchedOrigin, fst := sc2.fwdCache.searchForward(eng.nfa, input, 0, eng.nfa.isAnchoredStart, false)
+	end, provenStart, fst := sc2.fwdCache.searchForward(eng.nfa, input, 0, eng.nfa.isAnchoredStart, false)
 	if fst != dfaFallbackUTF8 && fst != dfaFallbackThrash {
 		if fst == dfaNoMatch {
 			if want != nil {
@@ -113,13 +113,13 @@ func checkFullEngineParity(t testing.TB, expr string, eng *dfaEngine, re *regexp
 				t.Fatalf("forward lazyDFA end mismatch\n  pattern: %q\n  input:   %q (%x)\n  want:    %v\n  gotEnd:  %d",
 					expr, input, []byte(input), want, end)
 			}
-			if matchedOrigin && want[0] != 0 {
+			if provenStart >= 0 && want[0] != provenStart {
 				eng.putScratch(sc2)
-				t.Fatalf("forward lazyDFA unsound matchedOrigin=true\n  pattern: %q\n  input:   %q (%x)\n  want:    %v",
-					expr, input, []byte(input), want)
+				t.Fatalf("forward lazyDFA unsound provenStart=%d\n  pattern: %q\n  input:   %q (%x)\n  want:    %v",
+					provenStart, expr, input, []byte(input), want)
 			}
-			start := 0
-			if !matchedOrigin {
+			start := provenStart
+			if start < 0 {
 				rev := eng.getRevNFA()
 				var rst dfaStatus
 				start, rst = sc2.revCache.searchReverse(rev, input, end)
@@ -140,6 +140,32 @@ func checkFullEngineParity(t testing.TB, expr string, eng *dfaEngine, re *regexp
 					eng.putScratch(sc2)
 					t.Fatalf("windowed backtracker mismatch\n  pattern: %q\n  input:   %q (%x)\n  want:    %v\n  gotBT:   %v (bst=%d)",
 						expr, input, []byte(input), want, gotBT, bst)
+				}
+			}
+		}
+	}
+	// 4. Also verify searchForward with nonzero literalPrefix startPos + provenStart soundness.
+	if !eng.nfa.isAnchoredStart && len(eng.nfa.literalPrefix) > 0 {
+		if sp := indexLiteral(input, eng.nfa.literalPrefix, 0); sp > 0 {
+			end2, ps2, fst2 := sc2.fwdCache.searchForward(eng.nfa, input, sp, false, false)
+			if fst2 != dfaFallbackUTF8 && fst2 != dfaFallbackThrash {
+				if fst2 == dfaNoMatch {
+					if want != nil {
+						eng.putScratch(sc2)
+						t.Fatalf("nonzero startPos=%d false negative\n  pattern: %q\n  input:   %q (%x)\n  want:    %v",
+							sp, expr, input, []byte(input), want)
+					}
+				} else {
+					if want == nil || end2 != want[1] {
+						eng.putScratch(sc2)
+						t.Fatalf("nonzero startPos=%d end mismatch\n  pattern: %q\n  input:   %q (%x)\n  want:    %v\n  gotEnd:  %d",
+							sp, expr, input, []byte(input), want, end2)
+					}
+					if ps2 >= 0 && want[0] != ps2 {
+						eng.putScratch(sc2)
+						t.Fatalf("nonzero startPos=%d unsound provenStart=%d\n  pattern: %q\n  input:   %q (%x)\n  want:    %v",
+							sp, ps2, expr, input, []byte(input), want)
+					}
 				}
 			}
 		}
