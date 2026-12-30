@@ -19,12 +19,13 @@ const (
 	lazySpecialBit      uint32 = 0x80000000
 	lazyMatchBit        uint32 = 0x40000000
 	lazyOriginMatchBit  uint32 = 0x20000000
+	lazyIdleBit         uint32 = 0x10000000 // canonical non-origin idle state eligible for mandatory prefix re-jump
 	lazyDead            uint32 = 0x80000001
 	lazyFallback        uint32 = 0x80000002 // invalid UTF-8 -> delegate to stdlib (not a thrash)
 	lazyThrash          uint32 = 0x80000003 // cache flush/budget overflow -> thrash backoff
 	lazyDeadMatch       uint32 = 0xC0000000 // terminal match (started at pos > startPos)
 	lazyDeadMatchOrigin uint32 = 0xE0000000 // terminal match (strictly started at startPos)
-	lazyOffsetMask      uint32 = 0x1FFFFFFF
+	lazyOffsetMask      uint32 = 0x0FFFFFFF
 	lazyOriginSentinel  uint32 = ^uint32(0) // separates startPos threads from later-start threads
 
 	metaMatch       uint8 = 1 << 0
@@ -34,6 +35,7 @@ const (
 	metaOriginOnly  uint8 = 1 << 4 // all active PCs in this state originated strictly at startPos
 	metaOriginMatch uint8 = 1 << 5 // the delayed match carried by metaMatch originated at startPos
 	metaHasSentinel uint8 = 1 << 6 // state PCs are split by lazyOriginSentinel into origin | later
+	metaIdle        uint8 = 1 << 7 // canonical non-origin idle state: meta==0 && pcs==[unanchoredStart]
 
 	maxLazyDFAStates    = 2048
 	maxLazyDFABytes     = 512 * 1024
@@ -387,6 +389,8 @@ func (c *lazyDFACache) encodeSID(idx uint32, meta uint8) uint32 {
 		if meta&metaOriginMatch != 0 {
 			sid |= lazyOriginMatchBit
 		}
+	} else if meta&metaIdle != 0 {
+		sid |= lazySpecialBit | lazyIdleBit
 	}
 	return sid
 }
@@ -627,6 +631,10 @@ func (c *lazyDFACache) computeForwardNext(nfa *byteNFA, curOff uint32, class int
 		}
 	}
 
+	if nfa.canPrefixRejump && nextMeta == 0 && len(nextPCs) == 1 && nextPCs[0] == nfa.unanchoredStart {
+		nextMeta = metaIdle
+	}
+
 	var flushed, ok bool
 	nextSID, flushed, ok = c.internState(nextMeta, nextPCs, progress, progressBase, flushes)
 	if !ok {
@@ -639,14 +647,14 @@ func (c *lazyDFACache) computeForwardNext(nfa *byteNFA, curOff uint32, class int
 }
 
 // searchForward runs the Leftmost-First Forward Lazy DFA starting at startPos.
-// Returns (endPos, matchedOrigin, status), where matchedOrigin is true iff the winning
-// Leftmost-First match is mathematically proven to begin at startPos (allowing callers
-// to skip Reverse Lazy DFA completely).
+// Returns (endPos, provenStart, status), where provenStart >= 0 iff the winning
+// Leftmost-First match is mathematically proven to begin at provenStart (allowing
+// callers to skip Reverse Lazy DFA completely, even after a canonical idle re-jump).
 // If stopAtFirstMatch is true (for boolean MatchString), it returns as soon as any match is seen.
-func (c *lazyDFACache) searchForward(nfa *byteNFA, input string, startPos int, anchored bool, stopAtFirstMatch bool) (int, bool, dfaStatus) {
+func (c *lazyDFACache) searchForward(nfa *byteNFA, input string, startPos int, anchored bool, stopAtFirstMatch bool) (int, int, dfaStatus) {
 	if c.thrashSkip > 0 {
 		c.thrashSkip--
-		return -1, false, dfaFallbackThrash
+		return -1, -1, dfaFallbackThrash
 	}
 	c.init(len(nfa.insts), nfa.stride, nfa.strideShift)
 	flushes := 0
@@ -654,20 +662,22 @@ func (c *lazyDFACache) searchForward(nfa *byteNFA, input string, startPos int, a
 		flushes = 1
 	}
 	progressBase := startPos
+	originPos := startPos
 	s := c.forwardStartState(nfa, input, startPos, anchored, startPos, &progressBase, &flushes)
 	if s == lazyThrash {
 		c.recordThrash()
-		return -1, false, dfaFallbackThrash
+		return -1, -1, dfaFallbackThrash
 	}
 	if s == lazyFallback {
-		return -1, false, dfaFallbackUTF8
+		return -1, -1, dfaFallbackUTF8
 	}
 
 	classes := &nfa.byteClasses
 	trans := c.trans
 	n := len(input)
 	lastMatch := -1
-	lastMatchOrigin := false
+	lastMatchStart := -1
+	rejumpFails := 0
 	at := startPos
 
 	for at < n {
@@ -715,33 +725,71 @@ func (c *lazyDFACache) searchForward(nfa *byteNFA, input string, startPos int, a
 		if next == lazyDead {
 			c.thrashBackoff = 0
 			if lastMatch >= 0 {
-				return lastMatch, lastMatchOrigin, dfaMatch
+				return lastMatch, lastMatchStart, dfaMatch
 			}
-			return -1, false, dfaNoMatch
+			return -1, -1, dfaNoMatch
 		}
 		if next == lazyFallback {
-			return -1, false, dfaFallbackUTF8
+			return -1, -1, dfaFallbackUTF8
 		}
 		if next == lazyThrash {
 			c.recordThrash()
-			return -1, false, dfaFallbackThrash
+			return -1, -1, dfaFallbackThrash
 		}
 		if next == lazyDeadMatchOrigin {
 			c.thrashBackoff = 0
-			return at, true, dfaMatch
+			return at, originPos, dfaMatch
 		}
 		if next == lazyDeadMatch {
 			c.thrashBackoff = 0
-			return at, false, dfaMatch
+			return at, -1, dfaMatch
 		}
 		if next&lazyMatchBit != 0 {
 			lastMatch = at
-			lastMatchOrigin = next&lazyOriginMatchBit != 0
+			if next&lazyOriginMatchBit != 0 {
+				lastMatchStart = originPos
+			} else {
+				lastMatchStart = -1
+			}
 			if stopAtFirstMatch {
 				c.thrashBackoff = 0
-				return at, lastMatchOrigin, dfaMatch
+				return at, lastMatchStart, dfaMatch
 			}
 			s = next & lazyOffsetMask
+		} else if next&lazyIdleBit != 0 {
+			// Entered canonical non-origin idle state [unanchoredStart] with no live
+			// earlier threads and no lookbehind assertions: jump monotonically via
+			// SIMD indexLiteral to the next occurrence of the mandatory literal prefix.
+			s = next & lazyOffsetMask
+			at++
+			if !anchored && lastMatch < 0 && at < n && rejumpFails < 4 {
+				pos := indexLiteral(input, nfa.literalPrefix, at)
+				if pos < 0 {
+					c.thrashBackoff = 0
+					return -1, -1, dfaNoMatch
+				}
+				gap := pos - at
+				if gap < 16 {
+					rejumpFails++
+				} else {
+					rejumpFails = 0
+				}
+				if gap > 0 {
+					progressBase += gap
+					at = pos
+					originPos = pos
+					s = c.forwardStartState(nfa, input, pos, false, pos, &progressBase, &flushes)
+					trans = c.trans
+					if s == lazyThrash {
+						c.recordThrash()
+						return -1, -1, dfaFallbackThrash
+					}
+					if s == lazyFallback {
+						return -1, -1, dfaFallbackUTF8
+					}
+				}
+			}
+			continue
 		} else {
 			s = next
 		}
@@ -755,23 +803,23 @@ func (c *lazyDFACache) searchForward(nfa *byteNFA, input string, startPos int, a
 		next = c.computeForwardNext(nfa, s, eoiCls, n, &progressBase, &flushes)
 	}
 	if next == lazyFallback {
-		return -1, false, dfaFallbackUTF8
+		return -1, -1, dfaFallbackUTF8
 	}
 	if next == lazyThrash {
 		c.recordThrash()
-		return -1, false, dfaFallbackThrash
+		return -1, -1, dfaFallbackThrash
 	}
 	c.thrashBackoff = 0
 	if next == lazyDeadMatchOrigin || next&lazyOriginMatchBit != 0 {
-		return n, true, dfaMatch
+		return n, originPos, dfaMatch
 	}
 	if next == lazyDeadMatch || next&lazyMatchBit != 0 {
-		return n, false, dfaMatch
+		return n, -1, dfaMatch
 	}
 	if lastMatch >= 0 {
-		return lastMatch, lastMatchOrigin, dfaMatch
+		return lastMatch, lastMatchStart, dfaMatch
 	}
-	return -1, false, dfaNoMatch
+	return -1, -1, dfaNoMatch
 }
 
 // --- Reverse Longest-Match Lazy DFA ---
@@ -939,6 +987,10 @@ func (c *lazyDFACache) computeReverseNext(rev *revNFA, curOff uint32, class int,
 		if nfa.hasEndLine && nfa.hasNLClass && uint8(class) == nfa.nlClass {
 			nextMeta |= metaNL
 		}
+	}
+
+	if nfa.canPrefixRejump && nextMeta == 0 && len(nextPCs) == 1 && nextPCs[0] == nfa.unanchoredStart {
+		nextMeta = metaIdle
 	}
 
 	var flushed, ok bool

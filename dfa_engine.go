@@ -243,8 +243,8 @@ func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, F
 		}
 	}
 
-	// 2. Forward Lazy DFA locates exact Leftmost-First match end (and proves whether start == startPos).
-	end, matchedOrigin, fst := sc.fwdCache.searchForward(nfa, content, startPos, nfa.isAnchoredStart, false)
+	// 2. Forward Lazy DFA locates exact Leftmost-First match end (and proves exact start whenever possible).
+	end, provenStart, fst := sc.fwdCache.searchForward(nfa, content, startPos, nfa.isAnchoredStart, false)
 	if fst == dfaFallbackThrash {
 		return false, FallbackDFAThrash, routeStdlibFallback
 	}
@@ -255,9 +255,9 @@ func (e *dfaEngine) findSubmatchInto(sc *engineScratch, content string) (bool, F
 		return false, FallbackNone, routeLazyDFABacktrack
 	}
 
-	// 3. Reverse Lazy DFA locates exact match start (skipped whenever anchored or matchedOrigin == true).
-	start := startPos
-	if !matchedOrigin {
+	// 3. Reverse Lazy DFA locates exact match start (skipped whenever provenStart >= 0).
+	start := provenStart
+	if start < 0 {
 		rev := e.getRevNFA()
 		var rst dfaStatus
 		start, rst = sc.revCache.searchReverse(rev, content, end)

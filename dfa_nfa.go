@@ -92,6 +92,7 @@ type byteNFA struct {
 	isAnchoredStart bool
 	literalPrefix   string
 	requiredLiteral string
+	canPrefixRejump bool
 
 	// Backtracker visited-state compression count (nodes with distinct in-degree >= 2).
 	numBTVis int
@@ -245,6 +246,15 @@ func compileByteNFAFromParsed(re *syntax.Regexp, prog *syntax.Prog, numCap int) 
 
 	// Short-circuit pure nfaNop chains so execution and closures skip them.
 	b.collapseNops()
+
+	// Forward DFA canonical idle-state mandatory literal-prefix re-jump eligibility:
+	// strictly unanchored, >= 2-byte exact UTF-8 literal prefix, and no lookbehind
+	// empty-width assertions so the canonical idle state is context-independent.
+	b.nfa.canPrefixRejump = !b.nfa.isAnchoredStart &&
+		len(b.nfa.literalPrefix) >= 2 &&
+		!b.nfa.hasBeginText &&
+		!b.nfa.hasBeginLine &&
+		!b.nfa.hasWordBoundary
 
 	// Build 128-bit ASCII fast-path bitmaps for nfaSparse instructions
 	// and sound per-nfaAlt first-byte / empty pruning metadata for runBacktrack.

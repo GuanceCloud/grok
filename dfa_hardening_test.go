@@ -959,3 +959,243 @@ func TestAltFirstBytePruningAndSelfLoopZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestForwardDFAPrefixRejumpHardening(t *testing.T) {
+	// 1. Eligibility matrix for canPrefixRejump.
+	eligCases := []struct {
+		expr string
+		want bool
+	}{
+		{`foo[0-9]+`, true},
+		{`"app.env":"(?P<env>.*?)"`, true},
+		{`foo$`, true},
+		{`foo\z`, true},
+		{`你好[0-9]+`, true},
+		{`a[0-9]+`, false},          // 1-byte prefix excluded
+		{`^foo[0-9]+`, false},       // strictly anchored
+		{`(?m)^foo[0-9]`, false},    // hasBeginLine
+		{`\bfoo[0-9]`, false},       // hasWordBoundary
+		{`\Bfoo[0-9]`, false},       // hasWordBoundary
+		{`(?:\Afoo|foo)X`, false},   // hasBeginText
+		{`(?i)foo[0-9]`, false},     // FoldCase -> no literalPrefix
+		{`.foo[0-9]`, false},        // wildcard before literal
+		{`\x{FFFD}foo`, false},      // RuneError excluded from safeLiteralString
+		{`(?:foo|bar)[0-9]`, false}, // no common >=2-byte prefix
+	}
+	for _, tc := range eligCases {
+		re := regexp.MustCompile(tc.expr)
+		eng := compileDFAEngine(tc.expr, len(re.SubexpNames())*2)
+		if eng == nil {
+			t.Fatalf("compileDFAEngine(%q) returned nil", tc.expr)
+		}
+		if eng.nfa.canPrefixRejump != tc.want {
+			t.Fatalf("canPrefixRejump(%q) = %v, want %v (pref=%q)",
+				tc.expr, eng.nfa.canPrefixRejump, tc.want, eng.nfa.literalPrefix)
+		}
+	}
+
+	// 2. Comprehensive edge-case parity + nonzero startPos + origin soundness.
+	type parityCase struct {
+		name  string
+		expr  string
+		input string
+	}
+	pad3K := strings.Repeat("abcdefghij0123456789 ", 150)
+	parityCases := []parityCase{
+		{"fullmatch_rejump", `foo[0-9]+`, "fooX" + pad3K + "foo123"},
+		{"capture_rejump", `foo(?P<n>[0-9]+)`, "fooX" + pad3K + "foo123"},
+		{"nonzero_startPos_rejump", `foo(?P<n>[0-9]+)`, "leading noise fooX" + pad3K + "foo456"},
+		{"multi_rejump_no_match", `foo(?P<n>[0-9]+)`, "xxx fooA " + pad3K + " fooB " + pad3K + " fooC"},
+		{"multi_rejump_hit_end", `foo(?P<n>[0-9]+)`, "xxx fooA " + pad3K + " fooB " + pad3K + " foo99"},
+		{"leftmost_first_live_star", `foo.*bar`, "foo...foo...bar"},
+		{"leftmost_first_live_star_cap", `foo(?P<mid>.*)bar`, "foo...foo...bar"},
+		{"delayed_shorter_alt_long", `ab.*z|ab`, "ab........z"},
+		{"delayed_shorter_alt_short", `ab.*z|ab`, "ab........x"},
+		{"overlapping_abab", `abab[0-9]`, "ababab1"},
+		{"overlapping_aa", `aa[0-9]`, "aaa1"},
+		{"overlapping_prefix_mid", `abab(?P<d>[0-9])`, "xx ababX ababab9"},
+		{"multiline_begin_match", `(?m)^foo[0-9]`, "fooX.....\nfoo1"},
+		{"multiline_begin_nomatch", `(?m)^foo[0-9]`, "fooX.....foo1"},
+		{"word_boundary_nomatch", `\bfoo[0-9]`, "fooX.....xfoo1"},
+		{"word_boundary_match", `\bfoo[0-9]`, "fooX..... foo1"},
+		{"non_word_boundary", `\Bfoo[0-9]`, "xfooX.....xfoo1"},
+		{"end_line_eoi", `foo[0-9]+$`, "fooX.....foo123"},
+		{"end_text_eoi", `foo[0-9]+\z`, "fooX.....foo123"},
+		{"end_text_miss", `foo[0-9]+\z`, "fooX.....foo123\n"},
+		{"mixed_begin_text", `(?:\Afoo|foo)X`, "fooY.....fooX"},
+		{"invalid_utf8_between_dead_and_valid", `foo(?P<n>[0-9]+)`, "fooX___\xff___foo123"},
+		{"invalid_utf8_after_dead_nomatch", `foo(?P<n>[0-9]+)`, "fooX___\xff___bar"},
+		{"invalid_utf8_inside_active", `foo(?P<mid>.*)bar`, "fooX\xffbar"},
+		{"dot_prefix_invalid_utf8", `.foo`, "\xfffoo"},
+		{"runeerror_prefix_invalid_utf8", `\x{FFFD}foo`, "\xfffoo"},
+		{"utf8_multibyte_prefix_rejump", `你好(?P<n>[0-9]+)`, "前缀 你好X 世界" + strings.Repeat("日志内容", 100) + "你好42"},
+		{"utf8_multibyte_prefix_with_bad_bytes", `你好(?P<n>[0-9]+)`, "你好X\xff\xfe你好77"},
+		{"foldcase_no_rejump", `(?i)foo[0-9]`, "FOOX.....fOo9"},
+		{"unanchored_json_key_rejump", `"app.env":"(?P<env>[^"]+)"`, `{"app_x":1,"other":"` + pad3K + `","app.env":"prod"}`},
+		{"template_nongreedy_rejump", `\{\{(?P<var>.*?)\}\}`, "{a}{{bad" + pad3K + "{{TITLE}}"},
+	}
+
+	// Add 4-byte unroll boundary sweep around re-jump offsets.
+	for pad := 0; pad < 12; pad++ {
+		parityCases = append(parityCases, parityCase{
+			name:  fmt.Sprintf("unroll_boundary_pad_%d", pad),
+			expr:  `foo(?P<n>[0-9]+)`,
+			input: strings.Repeat("z", pad) + "fooX" + strings.Repeat("y", pad) + "foo7",
+		})
+	}
+
+	for _, tc := range parityCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			re := regexp.MustCompile(tc.expr)
+			eng := compileDFAEngine(tc.expr, len(re.SubexpNames())*2)
+			if eng == nil {
+				t.Fatalf("compileDFAEngine(%q) returned nil", tc.expr)
+			}
+
+			// Test both cold and warm DFA cache (3 repeats).
+			for rep := 0; rep < 3; rep++ {
+				checkFullEngineParity(t, tc.expr, eng, re, tc.input)
+
+				// Explicitly verify searchForward with nonzero startPos + provenStart soundness!
+				if !eng.nfa.isAnchoredStart && len(eng.nfa.literalPrefix) > 0 {
+					startPos := indexLiteral(tc.input, eng.nfa.literalPrefix, 0)
+					if startPos >= 0 {
+						want := re.FindStringSubmatchIndex(tc.input)
+						sc := eng.getScratch()
+						end, provenStart, fst := sc.fwdCache.searchForward(eng.nfa, tc.input, startPos, false, false)
+						if fst != dfaFallbackUTF8 && fst != dfaFallbackThrash {
+							if fst == dfaNoMatch {
+								if want != nil {
+									eng.putScratch(sc)
+									t.Fatalf("rep=%d startPos=%d false negative: want=%v", rep, startPos, want)
+								}
+							} else {
+								if want == nil || end != want[1] {
+									eng.putScratch(sc)
+									t.Fatalf("rep=%d startPos=%d end mismatch: want=%v gotEnd=%d", rep, startPos, want, end)
+								}
+								if provenStart >= 0 && want[0] != provenStart {
+									eng.putScratch(sc)
+									t.Fatalf("rep=%d startPos=%d UNSOUND provenStart=%d: wantStart=%d", rep, startPos, provenStart, want[0])
+								}
+							}
+						}
+						eng.putScratch(sc)
+					}
+				}
+			}
+		})
+	}
+
+	// 3. Invalid UTF-8 inside an active candidate MUST still trigger FallbackInvalidUTF8.
+	t.Run("active_candidate_invalid_utf8_preserves_fallback", func(t *testing.T) {
+		g, err := CompilePattern(`foo(?P<mid>.*)bar`, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta RunMeta
+		vals, err := g.RunWithMeta("fooX\xffbar", false, &meta)
+		if err != nil || len(vals) != 1 || vals[0] != "X\xff" {
+			t.Fatalf("unexpected match result: vals=%v err=%v", vals, err)
+		}
+		if meta.Path != RunPathFallback || meta.FallbackReason != FallbackInvalidUTF8 {
+			t.Fatalf("expected FallbackInvalidUTF8, got path=%s reason=%s", meta.Path, meta.FallbackReason)
+		}
+	})
+
+	// 4. Anti-quadratic O(N) guarantee on overlapping star & dense false positives.
+	t.Run("anti_quadratic_linear_scaling", func(t *testing.T) {
+		expr1 := `foo.*bar[0-9]`
+		in1 := strings.Repeat("foo ", 10000)
+		g1, err := CompilePattern(expr1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := time.Now()
+		if got, _ := g1.findSubmatchIndexWithRoute(in1); got != nil {
+			t.Fatalf("expected nil, got %v", got)
+		}
+		if d := time.Since(t0); d > 100*time.Millisecond {
+			t.Fatalf("foo.*bar[0-9] quadratic blowup: %v", d)
+		}
+
+		expr2 := `foo(?P<n>[0-9]+)`
+		in2 := strings.Repeat("fooX", 10000) + "foo42"
+		g2, err := CompilePattern(expr2, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t1 := time.Now()
+		got2, route2 := g2.findSubmatchIndexWithRoute(in2)
+		want2 := g2.re.FindStringSubmatchIndex(in2)
+		if route2 != routeLazyDFABacktrack || !intSlicesEqual(want2, got2) {
+			t.Fatalf("dense mismatch: route=%s want=%v got=%v", route2, want2, got2)
+		}
+		if d := time.Since(t1); d > 100*time.Millisecond {
+			t.Fatalf("dense false-positive too slow: %v", d)
+		}
+	})
+
+	// 5. Progress accounting: skipped gap must NOT mask genuine DFA thrashing.
+	t.Run("thrash_accounting_ignores_skipped_bytes", func(t *testing.T) {
+		expr := `zz[01]*1[01]{12}`
+		re := regexp.MustCompile(expr)
+		eng := compileDFAEngine(expr, len(re.SubexpNames())*2)
+		if eng == nil || !eng.nfa.canPrefixRejump {
+			t.Fatalf("expected eligible rejump engine for %q", expr)
+		}
+		// Build input with a huge 100 KiB skipped gap followed by an exponential-state binary burst.
+		var b strings.Builder
+		b.WriteString("zzX")
+		b.WriteString(strings.Repeat(" ", 100*1024))
+		b.WriteString("zz")
+		// De Bruijn-like pseudo-random bit sequence to explode [01]*1[01]{12} DFA states.
+		x := uint32(0x12345678)
+		for i := 0; i < 6000; i++ {
+			x ^= x << 13
+			x ^= x >> 17
+			x ^= x << 5
+			if x&1 != 0 {
+				b.WriteByte('1')
+			} else {
+				b.WriteByte('0')
+			}
+		}
+		in := b.String()
+		sc := eng.getScratch()
+		sc.fwdCache.init(len(eng.nfa.insts), eng.nfa.stride, eng.nfa.strideShift)
+		sc.fwdCache.maxStates = 64 // tighten to force thrash check under test
+		_, _, fst := sc.fwdCache.searchForward(eng.nfa, in, 0, false, false)
+		eng.putScratch(sc)
+		if fst != dfaFallbackThrash {
+			t.Fatalf("expected dfaFallbackThrash despite 100KiB skipped gap, got status=%d", fst)
+		}
+	})
+
+	// 6. Steady-state 0 allocs/op and route verification on sparse 3 KiB re-jump.
+	t.Run("sparse_rejump_zero_alloc", func(t *testing.T) {
+		expr := `"app.env":"(?P<env>[^"]+)"`
+		in := `{"app_x":1,"pad":"` + pad3K + `","app.env":"prod"}`
+		g, err := CompilePattern(expr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := g.re.FindStringSubmatchIndex(in)
+		got, route := g.findSubmatchIndexWithRoute(in)
+		if route != routeLazyDFABacktrack || !intSlicesEqual(want, got) {
+			t.Fatalf("mismatch: route=%s want=%v got=%v", route, want, got)
+		}
+		sc := g.engine.getScratch()
+		allocs := testing.AllocsPerRun(50, func() {
+			matched, fb, _ := g.engine.findSubmatchInto(sc, in)
+			if fb != FallbackNone || !matched {
+				t.Fatalf("unexpected failure: matched=%v fb=%s", matched, fb)
+			}
+		})
+		g.engine.putScratch(sc)
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs/op, got %.2f", allocs)
+		}
+	})
+}
